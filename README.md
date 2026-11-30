@@ -1,15 +1,16 @@
-# Continuous connection identity recovery
+# surge-tv-observer
 
-Independent fixed-version repair after b24c23ed. Stable main and old fixed releases are unchanged. Publication alone does not deploy or start a task.
+Bounded, verifiable Surge tvOS autonomous observer and guarded-retry bundle.
 
-When a continuous target reports a previously seen connection ID with a different start time, only that endpoint's measurement baseline is rebuilt. Old rate, low-speed, startup and successor evidence cannot authorize an action against the new identity. Fresh growth and natural startup protection are required again. Other endpoints continue; cumulative bytes, the shared ledger and last action clocks survive.
+- Branch: `codex/perf-fp-fn-20261130`
+- Code ID: `074878955b9eb7835b5625bc68b0db60e31d06e7d91991be279fb645fb60e567`
+- Bundle SHA-256: `4d596c3d24f2d9f5373336fb3e65b3e14a81c20fa4e709329217e35469b2d76c`
+- Capabilities: `actionsQualified=true` (requires explicit authorized job parameters; no device identity, target host, or credentials are embedded in this script)
 
-The five-second post-action protection, unlimited daily mode, thresholds, target matching, unique productive main requirements, wait handling and final identity/growth revalidation remain. Unknown action results, invalid/duplicate identities and clock faults still fail closed. Legacy finite profiles retain their identity-fault behavior.
-
-If identity changes during a reserved but definitely undispatched refresh, that action is cancelled without refund or replay. Recovery evidence retains bounded numeric old/new fingerprints and target identifiers in the existing 32-entry diagnostic container. Ordinary recovery uses the existing checkpoint cadence, without extra network polling or per-sample storage writes.
-
-Use a fixed commit URL and authoritative deployment sources. Close and export the previous task before upgrading the installation, preserve its ledger scope and action times, then verify TV declarations, resources and actual runtime separately. There are no installed bindings, private endpoints or credentials in this package. This release does not unlock a pre-existing unknown-action fault.
-
-574 offline checks passed, including 13,704 historical frames and 402 snapshot restores. Offline qualification covers identity reuse, zero traffic, repeated changes, endpoint isolation, startup and action protection, cancellation, unknown outcomes, bounded diagnostics/writes, snapshots, cron handoffs and the actual compiled worker. Historical replay remains part of the full verification. Real TV identity recovery and playback effects remain to be verified after deployment.
-
-Build identity: ad8472762a90de9773435b84b5390ea1e2857f460a9b60a85358e395b1967681.
+Changes in this release (`continuous-v1` only; legacy profiles retain exact historical parity):
+- Rolling short-window recovery extension (capped at 1.4 s) and deferred recovery-hold consumption during active 4 s / 5 s guards
+- Minimum 2.5 s post-action successor ramp guard (`successor_min_ramp_observation`)
+- Single-frame 100 ms TCP jitter tolerance during final `revalidate()` (while keeping strict first-frame growth, identity, and stall rejection)
+- Per-target `pending` isolation and bounded `suppressedLowSpeed` / `revalidateRejects` telemetry
+- High-speed sustained download (`>= 2.5x slowBps`) and mid-rearm 4 Hz adaptive cruise
+- Single-pass active request filtering, `Detector.lastUniqueMain`, and lazy sealed-action hydration on cron handoff

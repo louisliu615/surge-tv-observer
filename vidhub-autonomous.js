@@ -1,4 +1,4 @@
-// Version ad8472762a90de9773435b84b5390ea1e2857f460a9b60a85358e395b1967681; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version 074878955b9eb7835b5625bc68b0db60e31d06e7d91991be279fb645fb60e567; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="ad8472762a90de9773435b84b5390ea1e2857f460a9b60a85358e395b1967681";
+const __codeId="074878955b9eb7835b5625bc68b0db60e31d06e7d91991be279fb645fb60e567";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -188,14 +188,19 @@ __factories["src/core/detector"]=function(module,exports,require){
         if (s.state === 'WAIT') s.phaseAnchor = null;
       }
       let rate = null, mainId = null, shortRate = null, shortSpan = null;
+      this.lastUniqueMain = false;
       if (s.state === 'DOWNLOAD') {
         const j = Math.max(anchorPosition(rows, s.phaseAnchor), before(rows, 'time', now - p.speed_window_s));
         const growth = new Map();
         for (let k = j + 1; k < rows.length; k++)
           for (const [id, delta] of rows[k].changes)
             if (present.has(id)) growth.set(id, (growth.get(id) || 0) + delta);
-        let largest = 0;
-        for (const [id, value] of growth) if (value > largest) { largest = value; mainId = id; }
+        let largest = 0, secondLargest = 0;
+        for (const [id, value] of growth) {
+          if (value > largest) { secondLargest = largest; largest = value; mainId = id; }
+          else if (value > secondLargest) secondLargest = value;
+        }
+        this.lastUniqueMain = mainId !== null && largest > 0 && largest > secondLargest;
         const span = now - rows[j].time;
         if (span >= p.minimum_evidence_s && mainId !== null) rate = (s.total - rows[j].total) / span;
       }
@@ -659,13 +664,13 @@ __factories["src/policy/recovery-review-policy"]=function(module,exports,require
 // Candidate policy only, enabled by the explicit long-v1 task profile.
 // A stagnant successor is a separate decision; ordinary WAIT stays protected.
 const DEFAULTS=Object.freeze({observation_s:5,stall_s:3,tracking_s:30,max_rescues:1,
-  progress_s:1,progress_bytes:65536,near_zero_Bps:40960,dip_s:1.5,fast_memory_s:10});
+  progress_s:1,progress_bytes:65536,near_zero_Bps:40960,dip_s:1.5,fast_memory_s:10,successor_min_ramp_s:2.5});
 const fp=r=>`${r.id}/${r.started}/${r.engine}`;
 const fresh=()=>({actionAt:null,old:null,known:[],successor:null,previous:null,quietAt:null,
   progressSeconds:0,progressBytes:0,started:false,resumed:false,disarmed:null,rescues:0,fast:null,
   hadTarget:false,emptyAt:null,emptyLast:null,entryAt:null});
 class RecoveryReview {
-  constructor(slowBps=2000000){this.slowBps=slowBps;this.s=fresh();}
+  constructor(slowBps=2000000,continuous=false){this.slowBps=slowBps;this.continuous=continuous;this.s=fresh();}
   afterAction(action,t){
     const rescue=action.decision?.reason==='stalled_own_successor';
     const used=this.s.resumed?0:this.s.rescues;
@@ -686,6 +691,9 @@ class RecoveryReview {
       if(!ownPending&&(!s.hadTarget||(s.emptyAt!==null&&s.emptyLast-s.emptyAt>=.6)))s.entryAt=t;
       s.hadTarget=true;s.emptyAt=null;s.emptyLast=null;
     }else {s.emptyAt=null;s.emptyLast=null;}
+    if(this.continuous&&s.actionAt!==null&&s.successorFirstSeen===undefined&&f.targets.length){
+      if(f.targets.some(r=>fp(r)!==s.old))s.successorFirstSeen=t;
+    }
     if(s.actionAt!==null&&p.reliable_read&&p.state==='DOWNLOAD'&&!p.protected&&f.unique_main&&p.main_delta_bytes>0)
       s.started=true;
     if(p.reliable_read&&p.state==='DOWNLOAD'&&f.unique_main&&p.phase_rate_Bps>=this.slowBps){
@@ -728,6 +736,9 @@ class RecoveryReview {
     const fast=this.s.fast,p=f.point;
     if(d.row&&this.s.entryAt!==null&&f.time_s-this.s.entryAt<4)
       return {row:null,reason:'natural_download_startup'};
+    if(this.continuous&&d.row&&this.s.actionAt!==null&&this.s.successorFirstSeen!=null&&
+      f.time_s-this.s.successorFirstSeen<DEFAULTS.successor_min_ramp_s)
+      return {row:null,reason:'successor_min_ramp_observation'};
     if(d.row&&fast&&fast.id===fp(d.row)&&f.time_s-fast.at<=DEFAULTS.fast_memory_s&&
       p.low_since_s!==null&&p.elapsed_s-p.low_since_s<DEFAULTS.dip_s)
       return {row:null,reason:'recent_fast_dip_confirmation'};
@@ -799,12 +810,12 @@ class WaitSampling {
     return {...s};
   }
   resetCadence(markLost=true){
-    this.previous=null;this.stableSince=null;this.periodMs=FAST;this.coarseRead=false;this.unchanged=false;
+    this.previous=null;this.stableSince=null;this.cruiseSince=null;this.fastReads=0;this.periodMs=FAST;this.coarseRead=false;this.unchanged=false;
     // A handoff must not forget a coarse interval that might contain growth.
     if(markLost&&this.s.intent!==null)this.s.intent='uncertain';
   }
   lost(){if(this.s.intent!==null)this.s.intent='uncertain';this.s.newSeenMs=null;this.s.newSeenKey=null;
-    this.stableSince=null;this.periodMs=FAST;}
+    this.stableSince=null;this.cruiseSince=null;this.fastReads=0;this.periodMs=FAST;}
   afterAction(){this.s=fresh();this.resetCadence();}
   ingest(f){
     const s=this.s,t=f.time_s*1000,row=f.targets.length===1?f.targets[0]:null,old=this.previous;
@@ -814,6 +825,7 @@ class WaitSampling {
     const reliable=f.point.reliable_read===true&&contiguous&&same;
     this.unchanged=!!(reliable&&row.inBytes===old.bytes);
     this.coarseRead=this.periodMs===WAIT;
+    if(this.periodMs===FAST)this.fastReads++;
     if(s.intent!==null){
       if(!reliable){
         s.intent='uncertain';
@@ -855,6 +867,7 @@ class WaitSampling {
       f.rearm.window_remaining_s===0&&!ownPending&&!entryPending&&!pending&&
       (s.guardUntilMs===null||f.time_s*1000>=s.guardUntilMs);
     if(safe){
+      this.cruiseSince=null;
       if(this.stableSince===null)this.stableSince=f.time_s*1000;
       if(f.time_s*1000-this.stableSince>=DWELL-1e-6){
         // Reliable quiet re-established: an isolated pulse cannot consume a
@@ -863,6 +876,21 @@ class WaitSampling {
         this.periodMs=WAIT;return WAIT;
       }
     }else this.stableSince=null;
+    // Safe 4 Hz cruise during sustained high-speed download (>=2.5x slowBps) or
+    // the early portion of a fixed time guard (>1.5s remaining). Never sets WAIT intent.
+    const slowBps=pipeline.slowBps??2000000;
+    const highSpeed=f.targets.length===1&&p.state==='DOWNLOAD'&&p.protected===false&&p.reliable_read===true&&
+      finite(p.phase_rate_Bps)&&p.phase_rate_Bps>=slowBps*2.5&&
+      (p.short_rate_Bps===null||p.short_rate_Bps===undefined||(finite(p.short_rate_Bps)&&p.short_rate_Bps>=slowBps*2))&&
+      !ownPending&&!pending&&s.intent===null;
+    if(highSpeed){
+      if(this.cruiseSince===null)this.cruiseSince=f.time_s*1000;
+      if(f.time_s*1000-this.cruiseSince>=DWELL-1e-6){this.periodMs=WAIT;return WAIT;}
+    }else this.cruiseSince=null;
+    const earlyGuard=this.fastReads>=2&&f.targets.length===1&&p.state==='DOWNLOAD'&&p.protected===false&&p.reliable_read===true&&
+      !ownPending&&!pending&&s.intent===null&&
+      f.rearm.window_remaining_s>1.5&&f.rearm.window_remaining_s<4.6;
+    if(earlyGuard){this.periodMs=WAIT;return WAIT;}
     this.periodMs=f.targets.length?FAST:ABSENT;return this.periodMs;
   }
 }
@@ -888,6 +916,7 @@ function fingerprint(r){
 }
 function uniqueMain(d,p){
   if(p.main_id==null||!d.s.rows.length||d.s.phaseAnchor===null)return false;
+  if(typeof d.lastUniqueMain==='boolean')return d.lastUniqueMain;
   const rows=d.s.rows,now=rows.at(-1).time;let j=rows.length-1,a=0;
   while(j>0&&rows[j].time>now-d.p.speed_window_s)j--;
   while(a<rows.length-1&&rows[a].index<d.s.phaseAnchor)a++;
@@ -897,28 +926,44 @@ function uniqueMain(d,p){
   const v=[...totals].sort((a,b)=>b[1]-a[1]);
   return v.length>0&&v[0][0]===p.main_id&&v[0][1]>0&&(v.length===1||v[0][1]>v[1][1]);
 }
+const MAX_RECOVERY_HOLD_S=1.4;
 class MeasurementGate{
-  constructor(slowBps=2000000){this.slowBps=slowBps;this.reset();}
-  reset(){this.episode=null;this.recoveryUsed=false;this.holdUntil=null;}
-  consider(f){
+  constructor(slowBps=2000000,continuous=false){this.slowBps=slowBps;this.continuous=continuous;this.reset();}
+  reset(){this.episode=null;this.recoveryUsed=false;this.holdUntil=null;this.holdStart=null;}
+  consider(f,guardsClear=true,allowJitter=false){
     const p=f.point;
     if(['WAIT','UNCERTAIN'].includes(p.state)||p.protected||p.phase_rate_Bps>=this.slowBps)this.reset();
+    const jitterOk=allowJitter&&this.continuous&&['productive_low_speed_candidate','already_recorded_this_episode','current_growth_not_substantial'].includes(p.decision_reason)&&
+      p.recently_productive===true&&finite(p.short_rate_Bps)&&p.short_rate_Bps>=POLICY.near_zero_Bps;
+    const growthOk=finite(p.main_delta_bytes)&&finite(p.current_growth_floor_bytes)&&
+      (p.main_delta_bytes>0&&p.main_delta_bytes>=p.current_growth_floor_bytes);
+    const reasonOk=['productive_low_speed_candidate','already_recorded_this_episode'].includes(p.decision_reason)||jitterOk;
     if(p.state!=='DOWNLOAD'||p.protected!==false||p.reliable_read!==true||f.unique_main!==true||
       !finite(p.phase_rate_Bps)||!(p.phase_rate_Bps>0&&p.phase_rate_Bps<this.slowBps)||
       p.low_since_s==null||p.elapsed_s-p.low_since_s<.4||
       (p.hold_until_s!=null&&p.elapsed_s<p.hold_until_s)||
-      !finite(p.main_delta_bytes)||!finite(p.current_growth_floor_bytes)||
-      !(p.main_delta_bytes>0&&p.main_delta_bytes>=p.current_growth_floor_bytes)||
-      !['productive_low_speed_candidate','already_recorded_this_episode'].includes(p.decision_reason))
+      (!growthOk&&!jitterOk)||!reasonOk)
       return {row:null,reason:'fresh_main_not_eligible'};
     const rows=f.targets.filter(r=>r.id===p.main_id);
     if(rows.length!==1)return {row:null,reason:'main_not_unique_in_response'};
     const row=rows[0],ep=fingerprint(row)+'/'+p.low_since_s;
     if(ep!==this.episode){this.reset();this.episode=ep;}
-    if(p.recovery_used)this.recoveryUsed=true;
+    if(!this.continuous&&p.recovery_used)this.recoveryUsed=true;
+    if(this.continuous&&!guardsClear)return {row,reason:'eligible_fresh_measurement'};
+    if(this.continuous&&finite(p.short_rate_Bps)&&p.short_rate_Bps>=this.slowBps){
+      if(!this.recoveryUsed){
+        this.recoveryUsed=true;this.holdStart=f.time_s;this.holdUntil=f.time_s+.4;
+        return {row:null,reason:'start_executor_recovery_observation'};
+      }
+      const cap=(this.holdStart??f.time_s)+MAX_RECOVERY_HOLD_S;
+      if(f.time_s<cap){
+        this.holdUntil=Math.min(cap,f.time_s+.4);
+        return {row:null,reason:'bounded_executor_recovery_observation'};
+      }
+    }
     if(this.holdUntil!==null&&f.time_s<this.holdUntil)return {row:null,reason:'bounded_executor_recovery_observation'};
     if(!this.recoveryUsed&&p.short_rate_Bps>=this.slowBps){
-      this.recoveryUsed=true;this.holdUntil=f.time_s+.4;
+      this.recoveryUsed=true;this.holdStart=f.time_s;this.holdUntil=f.time_s+.4;
       return {row:null,reason:'start_executor_recovery_observation'};
     }
     return {row,reason:'eligible_fresh_measurement'};
@@ -954,10 +999,10 @@ class Pipeline{
     this.scope=scope;this.slowBps=slowBps;
     if(profile!==null&&!['long-v1','continuous-v1'].includes(profile))throw Error('invalid_pipeline_profile');
     this.continuous=profile==='continuous-v1';
-    this.review=profile!==null?new RecoveryReview(slowBps):null;
+    this.review=profile!==null?new RecoveryReview(slowBps,this.continuous):null;
     const fields=Object.fromEntries(['id','inBytes','local','deviceName','completed','failed'].map(k=>[k,[k]]));
     fields.url=['URL'];this.adapt=create({verified:true,rowsPath:['requests'],fields},scope);
-    this.detector=new Detector({slow_Bps:slowBps},scope);this.detector.protect();this.gate=new MeasurementGate(slowBps);
+    this.detector=new Detector({slow_Bps:slowBps},scope);this.detector.protect();this.gate=new MeasurementGate(slowBps,this.continuous);
     this.own=new RetryRearm({observation_s:5});this.startup=new DownloadStartup(POLICY);
     this.replacement=null;this.seen=new Map();this.lastTime=null;
   }
@@ -1018,14 +1063,15 @@ class Pipeline{
     // The own-action gate remains independent and retains its original time.
     Object.assign(this,p);
   }
-  consider(frame){
-    const d=this.considerMeasurement(frame);
+  consider(frame,allowJitter=false){
+    const d=this.considerMeasurement(frame,allowJitter);
     return this.sampling?this.sampling.filter(frame,d):d;
   }
-  considerMeasurement(frame){
+  considerMeasurement(frame,allowJitter=false){
     const rescue=this.review?.consider(frame);
     if(rescue?.row)return rescue;
-    const decision=this.gate.consider(frame);
+    const guardsClear=!this.continuous||(frame.rearm.retry_allowed&&frame.startup.startup_permits_retry);
+    const decision=this.gate.consider(frame,guardsClear,allowJitter);
     if(!decision.row)return rescue||decision;
     if(!frame.rearm.retry_allowed)return {row:null,reason:frame.rearm.reason};
     if(!frame.startup.startup_permits_retry)return {row:null,reason:frame.startup.reason};
@@ -1035,12 +1081,15 @@ class Pipeline{
     return this.review?this.review.filter(frame,decision):decision;
   }
   revalidate(first,last,nowMs){
-    const d=this.consider(last);if(!d.row)return d;
+    const d=this.consider(last,this.continuous);if(!d.row)return d;
     const rescue=d.reason==='stalled_own_successor';
     const dt=(last.received_ms-first.receivedMs)/1000,delta=d.row.inBytes-first.row.inBytes;
     const stillNearZero=dt>0&&dt<=.5&&delta>=0&&delta/dt<=POLICY.near_zero_Bps;
+    const growthValid=this.continuous
+      ?(dt>0&&(delta>0||(dt<=.4&&delta>=0&&last.point.recently_productive===true&&last.point.state==='DOWNLOAD')))
+      :d.row.inBytes>first.row.inBytes;
     if((rescue&&first.reason!==d.reason)||fingerprint(first.row)!==fingerprint(d.row)||
-      (rescue?!stillNearZero:d.row.inBytes<=first.row.inBytes))
+      (rescue?!stillNearZero:!growthValid))
       return {row:null,reason:'identity_changed_or_no_new_growth'};
     if(!finite(nowMs)||nowMs-last.received_ms<0||nowMs-last.received_ms>250)
       return {row:null,reason:'stale_before_dispatch'};
@@ -1141,6 +1190,7 @@ function writer(store){
   return function encode(s){
     if(!Array.isArray(s.actions))return JSON.stringify(s);
     const actions=s.actions.map(a=>{
+      if(a.detailRef)return a;
       const sealed=s.closed&&s.terminal||a.startedMs!==null&&
         (s.updatedMs-a.startedMs>=30000||a.followupEndMs!==null&&s.updatedMs>=a.followupEndMs);
       if(!sealed)return a;
@@ -1265,7 +1315,8 @@ function capture(p){
     startup:{clock:s.clock,previous:s.previous?{...s.previous,rows:[...s.previous.rows]}:null,
       history:s.history,tracks:[...s.tracks],quietSince:s.quietSince,waiting:s.waiting,waitOrigin:s.waitOrigin,
       start:s.start,end:s.end,source:s.source,episode:s.episode,awaitOwnSuccessor:s.awaitOwnSuccessor},
-    gate:{episode:p.gate.episode,recoveryUsed:p.gate.recoveryUsed,holdUntil:p.gate.holdUntil},
+    gate:{episode:p.gate.episode,recoveryUsed:p.gate.recoveryUsed,holdUntil:p.gate.holdUntil,
+      ...(p.continuous&&p.gate.holdStart!==null?{holdStart:p.gate.holdStart}:{})},
     replacement:p.replacement?{old:p.replacement.old,known:[...p.replacement.known],growing:[...p.replacement.growing],
       absent:p.replacement.absent,previous:p.replacement.previous}:null,seen:[...p.seen],lastTime:p.lastTime});
 }
@@ -1285,8 +1336,8 @@ function restore(x){
   const p=new Pipeline(x.continuous?'continuous-v1':'review' in x?'long-v1':null,x.scope??null,x.slowBps??2000000);if(x.scope)p.explicitScope=true;if(!p.detector.restore(x.core))throw Error('snapshot_core');
   if('sampling' in x)p.enableWaitSampling(x.sampling);
   if(p.review){
-    const r=x.review;exact(r,Object.keys(p.review.s));
-    if(!times(r,['actionAt','quietAt','emptyAt','emptyLast','entryAt'])||typeof r.hadTarget!=='boolean'||!integer(r.rescues)||r.rescues>1||
+    const r=x.review;exact(r,[...Object.keys(p.review.s),...('successorFirstSeen' in r?['successorFirstSeen']:[])]);
+    if(!times(r,['actionAt','quietAt','emptyAt','emptyLast','entryAt'])||('successorFirstSeen' in r&&!(r.successorFirstSeen===null||finite(r.successorFirstSeen)))||typeof r.hadTarget!=='boolean'||!integer(r.rescues)||r.rescues>1||
       !finite(r.progressSeconds)||r.progressSeconds<0||!integer(r.progressBytes)||
       typeof r.started!=='boolean'||typeof r.resumed!=='boolean'||
       ![null,'recovery_tracking_expired','successor_lost_or_ambiguous','successor_changed'].includes(r.disarmed)||
@@ -1320,10 +1371,11 @@ function restore(x){
       !finite(r.started)||!integer(r.engine))throw Error('snapshot_previous');
     previous={...s.previous,rows:new Map(rows)};}
   Object.assign(p.startup,copy(s),{previous,tracks:new Map(tracks)});
-  exact(x.gate,['episode','recoveryUsed','holdUntil']);
+  exact(x.gate,['episode','recoveryUsed','holdUntil',...('holdStart' in x.gate?['holdStart']:[])]);
   if(!(x.gate.episode===null||typeof x.gate.episode==='string')||typeof x.gate.recoveryUsed!=='boolean'||
-    !(x.gate.holdUntil===null||finite(x.gate.holdUntil)))throw Error('snapshot_gate');
-  Object.assign(p.gate,x.gate);
+    !(x.gate.holdUntil===null||finite(x.gate.holdUntil))||
+    ('holdStart' in x.gate&&!(x.gate.holdStart===null||finite(x.gate.holdStart))))throw Error('snapshot_gate');
+  Object.assign(p.gate,{holdStart:null},x.gate);
   const seen=pairs(x.seen,p.review?1024:256);
   if(seen.some(([id,fp])=>!integer(id)||typeof fp!=='string'))throw Error('snapshot_seen');
   p.seen=new Map(seen);p.lastTime=x.lastTime;
@@ -1376,6 +1428,39 @@ function observe(s,f,d,compact,pipeline){
     if(e.decisions.length>24){e.decisions.shift();e.decisionsDropped++;}
   }
   e.lastDecisionKey=key;
+  // Track sustained low-speed episodes (>=3s) suppressed without action.
+  const slowBps=pipeline?.slowBps??2000000,p=f.point;
+  const isLow=p.state==='DOWNLOAD'&&p.reliable_read===true&&Number.isFinite(p.phase_rate_Bps)&&p.phase_rate_Bps<slowBps;
+  if(s.continuous){
+    if(isLow&&!d.row){
+      const ep=e.__lowEp;
+      if(!ep||ep.targetId!==(f.targetId??null)||ep.mainId!==p.main_id||t-ep.endMs>1500){
+        if(ep&&ep.endMs-ep.startMs>=3000)flushLowEpisode(e,ep);
+        e.__lowEp={startMs:t,endMs:t,targetId:f.targetId??null,mainId:p.main_id,minRateBps:Math.round(p.phase_rate_Bps),
+          maxShortRateBps:Number.isFinite(p.short_rate_Bps)?Math.round(p.short_rate_Bps):null,reasons:{[d.reason]:1}};
+      }else{
+        ep.endMs=t;ep.minRateBps=Math.min(ep.minRateBps,Math.round(p.phase_rate_Bps));
+        if(Number.isFinite(p.short_rate_Bps))ep.maxShortRateBps=Math.max(ep.maxShortRateBps??0,Math.round(p.short_rate_Bps));
+        ep.reasons[d.reason]=(ep.reasons[d.reason]||0)+1;
+      }
+    }else if(e.__lowEp){
+      if(!d.row&&e.__lowEp.endMs-e.__lowEp.startMs>=3000)flushLowEpisode(e,e.__lowEp);
+      delete e.__lowEp;
+    }
+  }
+}
+function flushLowEpisode(e,ep){
+  if(!e.suppressedLowSpeed)e.suppressedLowSpeed=[];
+  const topReason=Object.entries(ep.reasons).sort((a,b)=>b[1]-a[1])[0]?.[0]??'unknown';
+  e.suppressedLowSpeed.push({startMs:ep.startMs,endMs:ep.endMs,durationMs:ep.endMs-ep.startMs,
+    ...(ep.targetId?{targetId:ep.targetId}:{}),minRateBps:ep.minRateBps,maxShortRateBps:ep.maxShortRateBps,topReason});
+  if(e.suppressedLowSpeed.length>24){e.suppressedLowSpeed.shift();e.suppressedLowSpeedDropped=(e.suppressedLowSpeedDropped||0)+1;}
+}
+function recordRevalidateReject(s,reason){
+  const e=s.longEvidence;if(!e||!s.continuous)return;
+  if(!e.revalidateRejects)e.revalidateRejects={};
+  const k=typeof reason==='string'&&/^[a-z_]{1,80}$/.test(reason)?reason:'unknown';
+  e.revalidateRejects[k]=(e.revalidateRejects[k]||0)+1;
 }
 function boundAction(a){
   // Keep decisions and the complete action ledger. Decimate only sample detail,
@@ -1406,10 +1491,13 @@ function validate(e){
   if(!e||e.version!==1||!Array.isArray(e.timeline)||e.timeline.length>291||
     !Array.isArray(e.decisions)||e.decisions.length>24||!Array.isArray(e.generations)||e.generations.length>3||
     e.generations.some(x=>!Number.isSafeInteger(x)||x<0)||
-    !['decisionsDropped','retiredGenerations','maxSavedBytes','lastObservedBytes'].every(k=>Number.isFinite(e[k])&&e[k]>=0))
+    !['decisionsDropped','retiredGenerations','maxSavedBytes','lastObservedBytes'].every(k=>Number.isFinite(e[k])&&e[k]>=0)||
+    ('suppressedLowSpeed' in e&&(!Array.isArray(e.suppressedLowSpeed)||e.suppressedLowSpeed.length>24))||
+    ('suppressedLowSpeedDropped' in e&&!(Number.isSafeInteger(e.suppressedLowSpeedDropped)&&e.suppressedLowSpeedDropped>=0))||
+    ('revalidateRejects' in e&&(!e.revalidateRejects||typeof e.revalidateRejects!=='object'||Array.isArray(e.revalidateRejects))))
     throw Error('invalid_long_evidence');
 }
-module.exports={fresh,observe,boundAction,retire,validate};
+module.exports={fresh,observe,boundAction,retire,validate,recordRevalidateReject};
 
 };
 __factories["src/autonomous/diagnostics"]=function(module,exports,require){
@@ -1527,7 +1615,7 @@ class SamplingEvidence {
     const reliable=same&&f.point.reliable_read===true&&f.read_ms<=250&&p.readMs<=250&&
       f.time_s*1000>p.midMs&&f.time_s*1000-p.midMs<=500+1e-6&&r.inBytes>=p.bytes;
     if(this.open&&(!same||!reliable))this.close(same?'read_gap':'identity_changed',t);
-    if(f.sampling.periodMs===WAIT){
+    if(f.sampling.periodMs===WAIT&&(f.sampling.intent!==null||f.sampling.guardStartMs===f.received_ms)){
       if(!reliable)e.unmeasuredWaitExits++;
       else if(r.inBytes>p.bytes){
         // True growth began somewhere between these observations. The bound
@@ -2026,7 +2114,7 @@ function validateHandoff(s,b){
   }
 }
 function start(o){
-  const b=o.binding,cont=b?.profile==='continuous-v1';let ended=false,owned=null,state=null,pipeline=null,pending=null,token=0,lastClock=null,reservedPending=null;
+  const b=o.binding,cont=b?.profile==='continuous-v1';let ended=false,owned=null,state=null,pipeline=null,pending=null,pendingByTarget=new Map(),token=0,lastClock=null,reservedPending=null;
   const done=(reason,extra={})=>o.done({reason,...extra});
   if(!b||b.enabled!==true){done('disabled');return;}
   validate(b);const rules=targetRules(b);
@@ -2038,7 +2126,7 @@ function start(o){
     lastClock=t;return t;}
   const expiry=b.expiresMs??Number.MAX_SAFE_INTEGER,cap=b.maxAttempts??Number.MAX_SAFE_INTEGER;
   const begin=now();if(begin<b.notBeforeMs){done('outside_run_window');return;}
-  const parent=ownership.head(store),same=parent.state?.runId===b.runId;
+  const parent=ownership.head(store,!cont),same=parent.state?.runId===b.runId;
   if(parent.state?.continuous&&!cont){done('continuous_budget_requires_scoped_task');return;}
   if(cont&&typeof o.readGrants!=='function')throw Error('continuous_service_required');
   const budgetMarker=ownership.PREFIX+'-continuous-scope';
@@ -2172,7 +2260,8 @@ function start(o){
     if(cont)continuous.pruneActions(state);
     state.pipeline=snapshots.capture(pipeline);state.updatedMs=now();
     if(state.longEvidence){
-      for(const a of state.actions)if(!a.__sealedExcerpt)evidence.boundAction(a);
+      if(state.longEvidence.__lowEp)delete state.longEvidence.__lowEp;
+      for(const a of state.actions)if(!a.__sealedExcerpt&&!a.detailRef)evidence.boundAction(a);
     }
     const raw=encode(state),savedBytes=byteLength(raw);if(savedBytes>MAX_STATE)throw Error('evidence_capacity');
     // Do not stringify the hydrated history a second time in the dispatch path.
@@ -2184,7 +2273,7 @@ function start(o){
     lastPersistedMs=state.updatedMs;
   }
   function finish(reason,handoff=false){
-    if(ended)return;ended=true;token++;pending=null;
+    if(ended)return;ended=true;token++;pending=null;pendingByTarget.clear();
     if(reservedPending)cancelReservation('session_ended',false);
     samplingLog?.close('session_boundary',o.now());
     state.closed=true;state.terminal=!handoff;state.reason=reason;state.phase=handoff?'handoff':'ended';
@@ -2254,7 +2343,7 @@ function start(o){
         a.firstThresholdMs=f.received_ms;
     }
     for(const a of state.actions){
-      if((f.targetId&&a.targetId!==f.targetId)||a.startedMs===null||row[0]<=a.startedMs||row[0]-a.startedMs>(state.longEvidence?30000:20000)||
+      if(a.detailRef||(f.targetId&&a.targetId!==f.targetId)||a.startedMs===null||row[0]<=a.startedMs||row[0]-a.startedMs>(state.longEvidence?30000:20000)||
         (a.followupEndMs!==null&&row[0]>=a.followupEndMs))continue;
       if(a.followup.length<102&&(!a.followup.length||row[0]-a.followup.at(-1)[0]>=(state.longEvidence?390:190)))a.followup.push(row);
     }
@@ -2277,7 +2366,7 @@ function start(o){
     state.dispatchCancellations.push({sequence:state.cancelledReservations,reservedMs:a.reservedMs,cancelledMs:t,
       reason,dispatched:false,allowance:a.allowance??null});
     if(state.dispatchCancellations.length>16)state.dispatchCancellations.shift();
-    event('dispatch_cancelled',{reason});reservedPending=null;pending=null;
+    event('dispatch_cancelled',{reason});reservedPending=null;pending=null;pendingByTarget.clear();
     if(save)persist();
   }
   function dispatchReserved(f,d,first){
@@ -2300,7 +2389,7 @@ function start(o){
     }
     const prev=state.actions.at(-2);if(prev)prev.followupEndMs=t;
     a.startedMs=t;state.invocations++;reservedPending=null;
-    samplingLog?.close('action',t);pipeline.afterAction(a,t);pending=null;
+    samplingLog?.close('action',t);pipeline.afterAction(a,t);pending=null;pendingByTarget.clear();
     const generation=++token;let replied=false;
     later(()=>{if(!replied&&generation===token)finish('kill_result_unknown_no_retry');},1000);
     try{o.api('POST','/v1/requests/kill',{id:d.row.id},reply=>guard(()=>{
@@ -2330,7 +2419,7 @@ function start(o){
     if(reservedPending)cancelReservation('refresh_read_failed');
     pipeline.sampling?.lost();
     samplingLog?.close('read_failure',now());
-    pending=null;state.readFailures=(state.readFailures||0)+1;state.readErrors=(state.readErrors||0)+1;
+    pending=null;pendingByTarget.clear();state.readFailures=(state.readFailures||0)+1;state.readErrors=(state.readErrors||0)+1;
     state.lastFault=reason;event('read_failed',{reason,consecutive:state.readFailures});
     diagnostics.fault(state.diagnostics,'read_failure',state,now(),reason,{lastCheckpointMs:lastPersistedMs});
     // Every retry occurs after a genuine >0.5 s gap. Existing ingest quarantine
@@ -2352,8 +2441,13 @@ function start(o){
       if(end>=sessionDeadline){yieldOrFinish();return;}
       if(!payload||!Array.isArray(payload.requests)){readFailure('invalid_requests_shape');return;}
       state.readFailures=0;
-      const relevant=payload.requests.filter(r=>{const dest=endpoint(r.URL);return dest&&rules.some(r=>matchesTarget(r,dest.host,dest.port))&&
-        r.local===true&&r.deviceName===b.deviceName&&r.completed===false&&r.failed===false;});
+      const relevant=[],idCounts=new Map();
+      for(const r of payload.requests){
+        if(r&&typeof r==='object'&&r.id!==undefined)idCounts.set(r.id,(idCounts.get(r.id)||0)+1);
+        if(!r||r.local!==true||r.deviceName!==b.deviceName||r.completed!==false||r.failed!==false)continue;
+        const dest=endpoint(r.URL);
+        if(dest&&rules.some(rule=>matchesTarget(rule,dest.host,dest.port)))relevant.push(r);
+      }
       if(relevant.some(r=>!['TCP','HTTPS'].includes(r.method)))throw Error('unexpected_target_transport');
       if(state.streamId===null&&relevant.length){const ids=new Set(relevant.map(r=>r.engineIdentifier));
         if(ids.size!==1||![...ids].every(integer))throw Error('ambiguous_stream_identity');state.streamId=[...ids][0];}
@@ -2363,12 +2457,14 @@ function start(o){
         diagnostics.fault(state.diagnostics,'engine_rebaseline',state,end,'engine_changed_rebaseline',
           {observedEngine,lastCheckpointMs:lastPersistedMs});
         pipeline=rebaseline(pipeline,end);
-        state.streamId=observedEngine;pending=null;
+        state.streamId=observedEngine;pending=null;pendingByTarget.clear();
       }
-      const f=pipeline.ingest(payload,t,end,state.streamId===null?undefined:state.streamId);lastFrame=f;
+      const hasDupRelevantId=relevant.some(r=>idCounts.get(r.id)>1);
+      const ingestPayload=hasDupRelevantId||payload.requests.length>10000?payload:{requests:relevant};
+      const f=pipeline.ingest(ingestPayload,t,end,state.streamId===null?undefined:state.streamId);lastFrame=f;
       const identityFrames=(pipeline.isTargetSet?pipeline.frames:[f]).filter(x=>x.identityRebaseline);
       if(identityFrames.length){
-        pending=null;
+        pending=null;pendingByTarget.clear();
         for(const x of identityFrames){
           diagnostics.fault(state.diagnostics,'identity_rebaseline',state,end,'connection_identity_rebaselined',
             {observedEngine,lastCheckpointMs:lastPersistedMs,identity:{targetId:x.targetId??null,...x.identityRebaseline}});
@@ -2410,17 +2506,27 @@ function start(o){
         else {cancelReservation('refresh_no_longer_eligible');later(tick,100);}
         return;
       }
+      const targetKey=f.targetId??'default';
       if(d.row&&mayAct()){
-        if(pending){
-          const first=pending;
-          const fresh=b.mode==='diagnostic'?(fingerprint(pending.row)===fingerprint(d.row)&&d.row.inBytes>pending.row.inBytes?
-            d:{row:null}):pipeline.revalidate(pending,f,now());pending=null;
+        const prevPending=cont?pendingByTarget.get(targetKey)??null:pending;
+        if(prevPending){
+          const first=prevPending;
+          const fresh=b.mode==='diagnostic'?(fingerprint(first.row)===fingerprint(d.row)&&d.row.inBytes>first.row.inBytes?
+            d:{row:null,reason:'diagnostic_revalidation_failed'}):pipeline.revalidate(first,f,now());
+          pending=null;if(cont)pendingByTarget.delete(targetKey);
           if(fresh.row&&action(f,fresh,first))return;
-        }else pending={row:d.row,reason:d.reason,receivedMs:end,...(f.targetId?{targetId:f.targetId}:{})};
-      }else pending=null;
-      // Continuous-only stable-WAIT optimization. Revalidation and all recovery
+          if(!fresh.row)evidence.recordRevalidateReject(state,fresh.reason);
+        }else{
+          const nextPending={row:d.row,reason:d.reason,receivedMs:end,...(f.targetId?{targetId:f.targetId}:{})};
+          if(cont)pendingByTarget.set(targetKey,nextPending);else pending=nextPending;
+        }
+      }else{
+        if(cont)pendingByTarget.delete(targetKey);else pending=null;
+      }
+      const anyPending=cont?(pendingByTarget.size>0?pendingByTarget.values().next().value:null):pending;
+      // Continuous-only adaptive cadence. Revalidation and all recovery
       // stay fast; legacy finite profiles retain their original cadence.
-      const period=pipeline.sampling?pipeline.sampling.next(f,pipeline,pending):f.targets.length?100:1000;
+      const period=pipeline.sampling?pipeline.sampling.next(f,pipeline,anyPending):f.targets.length?100:1000;
       samplingLog?.planned(period,end);
       if(end>=nextCheckpoint){persist();nextCheckpoint=end+schedule.checkpointMs;}
       later(tick,Math.min(Math.max(1,t+period-now()),Math.max(1,sessionDeadline-now())));
