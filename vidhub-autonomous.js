@@ -1,4 +1,4 @@
-// Version 074878955b9eb7835b5625bc68b0db60e31d06e7d91991be279fb645fb60e567; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version a235a728d31b4ee87c087d285bbe8a89d22e1a5f1bf03d3207eaf8fe6e5630b5; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="074878955b9eb7835b5625bc68b0db60e31d06e7d91991be279fb645fb60e567";
+const __codeId="a235a728d31b4ee87c087d285bbe8a89d22e1a5f1bf03d3207eaf8fe6e5630b5";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -189,6 +189,7 @@ __factories["src/core/detector"]=function(module,exports,require){
       }
       let rate = null, mainId = null, shortRate = null, shortSpan = null;
       this.lastUniqueMain = false;
+      this.lastConnRates = null;
       if (s.state === 'DOWNLOAD') {
         const j = Math.max(anchorPosition(rows, s.phaseAnchor), before(rows, 'time', now - p.speed_window_s));
         const growth = new Map();
@@ -202,7 +203,11 @@ __factories["src/core/detector"]=function(module,exports,require){
         }
         this.lastUniqueMain = mainId !== null && largest > 0 && largest > secondLargest;
         const span = now - rows[j].time;
-        if (span >= p.minimum_evidence_s && mainId !== null) rate = (s.total - rows[j].total) / span;
+        if (span >= p.minimum_evidence_s && mainId !== null) {
+          rate = (s.total - rows[j].total) / span;
+          this.lastConnRates = new Map();
+          for (const [id, value] of growth) this.lastConnRates.set(id, value / span);
+        }
       }
       const mainDelta = mainId !== null && previous.has(mainId) ? present.get(mainId) - previous.get(mainId) : 0;
       const currentFloor = p.activity_bytes * (rel - oldRel) / p.activity_window_s;
@@ -664,7 +669,8 @@ __factories["src/policy/recovery-review-policy"]=function(module,exports,require
 // Candidate policy only, enabled by the explicit long-v1 task profile.
 // A stagnant successor is a separate decision; ordinary WAIT stays protected.
 const DEFAULTS=Object.freeze({observation_s:5,stall_s:3,tracking_s:30,max_rescues:1,
-  progress_s:1,progress_bytes:65536,near_zero_Bps:40960,dip_s:1.5,fast_memory_s:10,successor_min_ramp_s:2.5});
+  progress_s:1,progress_bytes:65536,near_zero_Bps:40960,dip_s:1.5,fast_memory_s:10,
+  successor_min_ramp_s:2.5,sibling_fast_memory_s:5,sibling_degraded_memory_s:.5,fast_history_s:20});
 const fp=r=>`${r.id}/${r.started}/${r.engine}`;
 const fresh=()=>({actionAt:null,old:null,known:[],successor:null,previous:null,quietAt:null,
   progressSeconds:0,progressBytes:0,started:false,resumed:false,disarmed:null,rescues:0,fast:null,
@@ -674,11 +680,23 @@ class RecoveryReview {
   afterAction(action,t){
     const rescue=action.decision?.reason==='stalled_own_successor';
     const used=this.s.resumed?0:this.s.rescues;
-    this.s={...fresh(),actionAt:t,old:fp(action.connection),known:action.pre_action_targets.map(fp),
+    const old=fp(action.connection),prevSf=this.s.siblingFast,prevFh=this.s.fastHistory;
+    this.s={...fresh(),actionAt:t,old,known:action.pre_action_targets.map(fp),
       rescues:rescue?used+1:used,hadTarget:true};
+    if(this.continuous){
+      const keep=(m,ttl)=>{
+        if(!m||typeof m!=='object'||Array.isArray(m)||'id' in m)return null;
+        const out={};
+        for(const [k,at] of Object.entries(m))if(k!==old&&t-at<=ttl)out[k]=at;
+        return Object.keys(out).length?out:null;
+      };
+      const sf=keep(prevSf,DEFAULTS.sibling_fast_memory_s),fh=keep(prevFh,DEFAULTS.fast_history_s);
+      if(sf)this.s.siblingFast=sf;
+      if(fh)this.s.fastHistory=fh;
+    }
     if(action.pre_action_targets.length!==1)this.s.disarmed='successor_lost_or_ambiguous';
   }
-  ingest(f){
+  ingest(f,connRates=null){
     const s=this.s,p=f.point,t=f.time_s;
     // Absence polling is 1 Hz, outside the speed detector's 0.5 s limit.
     // Observe absence explicitly so a later viewing session still gets its
@@ -691,14 +709,51 @@ class RecoveryReview {
       if(!ownPending&&(!s.hadTarget||(s.emptyAt!==null&&s.emptyLast-s.emptyAt>=.6)))s.entryAt=t;
       s.hadTarget=true;s.emptyAt=null;s.emptyLast=null;
     }else {s.emptyAt=null;s.emptyLast=null;}
-    if(this.continuous&&s.actionAt!==null&&s.successorFirstSeen===undefined&&f.targets.length){
-      if(f.targets.some(r=>fp(r)!==s.old))s.successorFirstSeen=t;
+    const present=this.continuous?new Set(f.targets.map(fp)):null;
+    if(this.continuous&&s.actionAt!==null){
+      const seen=s.postActionSeen?{...s.postActionSeen}:{};
+      const inPostActionWindow=t-s.actionAt<=DEFAULTS.tracking_s;
+      for(const k of Object.keys(seen))
+        if(!present.has(k)||(!inPostActionWindow&&t-seen[k]>=DEFAULTS.successor_min_ramp_s))delete seen[k];
+      if(inPostActionWindow){
+        for(const r of f.targets){
+          const k=fp(r);
+          if(!s.known.includes(k)&&!(k in seen)&&Object.keys(seen).length<8)seen[k]=t;
+        }
+      }
+      if(Object.keys(seen).length)s.postActionSeen=seen;else delete s.postActionSeen;
     }
     if(s.actionAt!==null&&p.reliable_read&&p.state==='DOWNLOAD'&&!p.protected&&f.unique_main&&p.main_delta_bytes>0)
       s.started=true;
     if(p.reliable_read&&p.state==='DOWNLOAD'&&f.unique_main&&p.phase_rate_Bps>=this.slowBps){
-      const r=f.targets.find(x=>x.id===p.main_id);if(r)s.fast={id:fp(r),at:t};
+      const r=f.targets.find(x=>x.id===p.main_id);
+      if(r)s.fast={id:fp(r),at:t};
     }else if(p.state==='WAIT')s.fast=null;
+    if(this.continuous){
+      const sf=s.siblingFast&&!('id' in s.siblingFast)?{...s.siblingFast}:{};
+      for(const k of Object.keys(sf))if(!present.has(k)||t-sf[k]>DEFAULTS.sibling_fast_memory_s)delete sf[k];
+      const fh=s.fastHistory&&!Array.isArray(s.fastHistory)?{...s.fastHistory}:{};
+      for(const k of Object.keys(fh))if(!present.has(k)||t-fh[k]>DEFAULTS.fast_history_s)delete fh[k];
+      if(p.reliable_read&&p.state==='DOWNLOAD'&&connRates){
+        for(const r of f.targets){
+          if((connRates.get(r.id)??0)>=this.slowBps*2){
+            const k=fp(r);
+            sf[k]=t;
+            if(Object.keys(sf).length>8){
+              const oldest=Object.entries(sf).sort((a,b)=>a[1]-b[1])[0][0];
+              delete sf[oldest];
+            }
+            fh[k]=t;
+            if(Object.keys(fh).length>8){
+              const oldest=Object.entries(fh).sort((a,b)=>a[1]-b[1])[0][0];
+              delete fh[oldest];
+            }
+          }
+        }
+      }
+      if(Object.keys(sf).length)s.siblingFast=sf;else delete s.siblingFast;
+      if(Object.keys(fh).length)s.fastHistory=fh;else delete s.fastHistory;
+    }
     if(s.actionAt===null||s.resumed||s.disarmed)return;
     if(t-s.actionAt>DEFAULTS.tracking_s){s.disarmed='recovery_tracking_expired';return;}
     // Multiple possible successors or disappearance cannot establish lineage.
@@ -736,9 +791,21 @@ class RecoveryReview {
     const fast=this.s.fast,p=f.point;
     if(d.row&&this.s.entryAt!==null&&f.time_s-this.s.entryAt<4)
       return {row:null,reason:'natural_download_startup'};
-    if(this.continuous&&d.row&&this.s.actionAt!==null&&this.s.successorFirstSeen!=null&&
-      f.time_s-this.s.successorFirstSeen<DEFAULTS.successor_min_ramp_s)
-      return {row:null,reason:'successor_min_ramp_observation'};
+    if(this.continuous&&d.row&&this.s.actionAt!==null){
+      const seenAt=this.s.postActionSeen?.[fp(d.row)];
+      if(seenAt!=null&&f.time_s-seenAt<DEFAULTS.successor_min_ramp_s)
+        return {row:null,reason:'successor_min_ramp_observation'};
+    }
+    if(this.continuous&&d.row&&this.s.siblingFast){
+      const selfId=fp(d.row),present=new Set(f.targets.map(fp));
+      const fhAt=this.s.fastHistory&&!Array.isArray(this.s.fastHistory)?this.s.fastHistory[selfId]:null;
+      const degradedSelf=fhAt!=null&&f.time_s-fhAt<=DEFAULTS.fast_history_s;
+      const memS=degradedSelf?DEFAULTS.sibling_degraded_memory_s:DEFAULTS.sibling_fast_memory_s;
+      for(const [k,at] of Object.entries(this.s.siblingFast)){
+        if(k!==selfId&&present.has(k)&&f.time_s-at<=memS)
+          return {row:null,reason:'sibling_fast_stream_active'};
+      }
+    }
     if(d.row&&fast&&fast.id===fp(d.row)&&f.time_s-fast.at<=DEFAULTS.fast_memory_s&&
       p.low_since_s!==null&&p.elapsed_s-p.low_since_s<DEFAULTS.dip_s)
       return {row:null,reason:'recent_fast_dip_confirmation'};
@@ -790,6 +857,7 @@ __factories["src/policy/wait-sampling"]=function(module,exports,require){
 // Continuous runtime only. Dwell is ephemeral; a lost WAIT and its one-shot
 // measurement bound are durable. This is not a player buffer-watermark signal.
 const FAST=100,WAIT=250,ABSENT=1000,DWELL=1000;
+const CRUISE_DWELL=400;
 const fp=r=>`${r.id}/${r.started}/${r.engine}`;
 const finite=x=>typeof x==='number'&&Number.isFinite(x);
 const fresh=()=>({version:1,intent:null,identity:null,growthUpperMs:null,newSeenMs:null,newSeenKey:null,
@@ -810,24 +878,39 @@ class WaitSampling {
     return {...s};
   }
   resetCadence(markLost=true){
-    this.previous=null;this.stableSince=null;this.cruiseSince=null;this.fastReads=0;this.periodMs=FAST;this.coarseRead=false;this.unchanged=false;
+    this.previous=null;this.previousRows=null;this.stableSince=null;this.cruiseSince=null;this.fastReads=0;this.periodMs=FAST;this.coarseRead=false;this.unchanged=false;
     // A handoff must not forget a coarse interval that might contain growth.
     if(markLost&&this.s.intent!==null)this.s.intent='uncertain';
   }
   lost(){if(this.s.intent!==null)this.s.intent='uncertain';this.s.newSeenMs=null;this.s.newSeenKey=null;
-    this.stableSince=null;this.cruiseSince=null;this.fastReads=0;this.periodMs=FAST;}
+    this.previousRows=null;this.stableSince=null;this.cruiseSince=null;this.fastReads=0;this.periodMs=FAST;}
   afterAction(){this.s=fresh();this.resetCadence();}
   ingest(f){
     const s=this.s,t=f.time_s*1000,row=f.targets.length===1?f.targets[0]:null,old=this.previous;
+    const oldRows=this.previousRows;
+    const curRows=new Map(f.targets.map(r=>[fp(r),r.inBytes]));
     const same=!!(row&&old&&old.key===fp(row));
     const contiguous=f.read_ms<=250&&old&&old.readMs<=250&&t>old.time&&t-old.time<=500+1e-6&&
       (!same||row.inBytes>=old.bytes);
     const reliable=f.point.reliable_read===true&&contiguous&&same;
-    this.unchanged=!!(reliable&&row.inBytes===old.bytes);
+    const multiContiguous=f.targets.length>1&&f.read_ms<=250&&oldRows&&oldRows.readMs<=250&&
+      t>oldRows.time&&t-oldRows.time<=500+1e-6&&
+      f.targets.every(r=>!oldRows.map.has(fp(r))||r.inBytes>=oldRows.map.get(fp(r)));
+    const multiSameSet=multiContiguous&&f.targets.length===oldRows.map.size&&
+      f.targets.every(r=>oldRows.map.has(fp(r)));
+    const multiUnchanged=f.point.reliable_read===true&&multiSameSet&&
+      f.targets.every(r=>r.inBytes===oldRows.map.get(fp(r)));
+    const multiGrowing=f.point.reliable_read===true&&multiSameSet&&
+      f.targets.some(r=>r.inBytes>oldRows.map.get(fp(r)));
+    this.unchanged=!!((reliable&&row.inBytes===old.bytes)||multiUnchanged);
     this.coarseRead=this.periodMs===WAIT;
     if(this.periodMs===FAST)this.fastReads++;
     if(s.intent!==null){
-      if(!reliable){
+      if(f.targets.length>1){
+        if(!multiSameSet||f.point.reliable_read!==true){
+          s.intent='uncertain';s.newSeenMs=null;s.newSeenKey=null;
+        }else if(multiGrowing&&s.growthUpperMs===null){s.growthUpperMs=f.received_ms;}
+      }else if(!reliable){
         s.intent='uncertain';
         // New identities retain their first-observed natural startup origin.
         // Do not move it forward on each baseline/read or on continuous churn.
@@ -845,6 +928,7 @@ class WaitSampling {
       }
     }
     this.previous=row?{key:fp(row),bytes:row.inBytes,time:t,readMs:f.read_ms}:null;
+    this.previousRows=f.targets.length?{map:curRows,time:t,readMs:f.read_ms}:null;
     return this.view(f);
   }
   view(f){return {periodMs:this.periodMs,coarseRead:!!this.coarseRead,intent:this.s.intent,
@@ -862,7 +946,8 @@ class WaitSampling {
     const s=this.s,r=pipeline.review?.s,p=f.point;
     const ownPending=r&&r.actionAt!==null&&!r.resumed&&!r.disarmed;
     const entryPending=r&&r.entryAt!=null&&f.time_s-r.entryAt<4;
-    const safe=this.unchanged&&f.targets.length===1&&p.state==='WAIT'&&p.protected===false&&
+    const waitId=f.targets.length===1?fp(f.targets[0]):f.targets.length>1?f.targets.map(fp).sort().join(','):null;
+    const safe=this.unchanged&&waitId!==null&&waitId.length<150&&p.state==='WAIT'&&p.protected===false&&
       f.startup.waiting&&!f.startup.awaiting_own_successor&&f.startup.remaining_s===0&&
       f.rearm.window_remaining_s===0&&!ownPending&&!entryPending&&!pending&&
       (s.guardUntilMs===null||f.time_s*1000>=s.guardUntilMs);
@@ -872,22 +957,22 @@ class WaitSampling {
       if(f.time_s*1000-this.stableSince>=DWELL-1e-6){
         // Reliable quiet re-established: an isolated pulse cannot consume a
         // later download's origin. Only renewed confirmed WAIT rearms this.
-        s.intent='waiting';s.identity=fp(f.targets[0]);s.growthUpperMs=null;s.newSeenMs=null;s.newSeenKey=null;
+        s.intent='waiting';s.identity=waitId;s.growthUpperMs=null;s.newSeenMs=null;s.newSeenKey=null;
         this.periodMs=WAIT;return WAIT;
       }
     }else this.stableSince=null;
     // Safe 4 Hz cruise during sustained high-speed download (>=2.5x slowBps) or
-    // the early portion of a fixed time guard (>1.5s remaining). Never sets WAIT intent.
+    // the mid-portion of a fixed rearm guard (>1.5s remaining). Never sets WAIT intent.
     const slowBps=pipeline.slowBps??2000000;
-    const highSpeed=f.targets.length===1&&p.state==='DOWNLOAD'&&p.protected===false&&p.reliable_read===true&&
+    const highSpeed=f.targets.length>=1&&p.state==='DOWNLOAD'&&p.protected===false&&p.reliable_read===true&&
       finite(p.phase_rate_Bps)&&p.phase_rate_Bps>=slowBps*2.5&&
       (p.short_rate_Bps===null||p.short_rate_Bps===undefined||(finite(p.short_rate_Bps)&&p.short_rate_Bps>=slowBps*2))&&
       !ownPending&&!pending&&s.intent===null;
     if(highSpeed){
       if(this.cruiseSince===null)this.cruiseSince=f.time_s*1000;
-      if(f.time_s*1000-this.cruiseSince>=DWELL-1e-6){this.periodMs=WAIT;return WAIT;}
+      if(f.time_s*1000-this.cruiseSince>=CRUISE_DWELL-1e-6){this.periodMs=WAIT;return WAIT;}
     }else this.cruiseSince=null;
-    const earlyGuard=this.fastReads>=2&&f.targets.length===1&&p.state==='DOWNLOAD'&&p.protected===false&&p.reliable_read===true&&
+    const earlyGuard=this.fastReads>=2&&f.targets.length>=1&&p.state==='DOWNLOAD'&&p.protected===false&&p.reliable_read===true&&
       !ownPending&&!pending&&s.intent===null&&
       f.rearm.window_remaining_s>1.5&&f.rearm.window_remaining_s<4.6;
     if(earlyGuard){this.periodMs=WAIT;return WAIT;}
@@ -1041,7 +1126,7 @@ class Pipeline{
       if(this.review){const present=new Set(targets.map(fingerprint));
         this.replacement.growing=new Set([...this.replacement.growing].filter(k=>present.has(k)));}
     }
-    if(this.review)this.review.ingest(frame);
+    if(this.review)this.review.ingest(frame,this.continuous?this.detector.lastConnRates:null);
     if(this.sampling)frame.sampling=this.sampling.ingest(frame);
     return frame;
   }
@@ -1055,6 +1140,7 @@ class Pipeline{
     const pending=this.own.actionAt!==null&&nowMs/1000-this.own.actionAt<5;
     p.review.s={...this.review.s,disarmed:'successor_lost_or_ambiguous',successor:null,previous:null,
       quietAt:null,fast:null,hadTarget:pending,emptyAt:null,emptyLast:null,entryAt:null};
+    delete p.review.s.postActionSeen;delete p.review.s.siblingFast;delete p.review.s.fastHistory;
     // Baseline replacement may happen in active download, without a preceding
     // WAIT episode. Explicitly arm the natural window from this observation;
     // the ordinary wait-resume policy alone cannot cover that case.
@@ -1081,18 +1167,28 @@ class Pipeline{
     return this.review?this.review.filter(frame,decision):decision;
   }
   revalidate(first,last,nowMs){
-    const d=this.consider(last,this.continuous);if(!d.row)return d;
+    const d=this.consider(last,false);
+    const dt=(last.received_ms-first.receivedMs)/1000;
+    const nowValid=finite(nowMs)&&nowMs-last.received_ms>=0&&nowMs-last.received_ms<=250;
+    if(!d.row){
+      if(this.continuous&&!first.noDefer&&first.reason!=='stalled_own_successor'&&
+        dt>0&&dt<=.4&&nowValid&&last.point.state==='DOWNLOAD'&&
+        last.point.recently_productive===true&&last.point.reliable_read===true){
+        const dj=this.consider(last,true);
+        if(dj.row&&dj.reason!=='stalled_own_successor'&&fingerprint(first.row)===fingerprint(dj.row)&&
+          dj.row.inBytes>=first.row.inBytes)
+          return {row:null,reason:'revalidate_jitter_wait',defer:true};
+      }
+      return d;
+    }
     const rescue=d.reason==='stalled_own_successor';
-    const dt=(last.received_ms-first.receivedMs)/1000,delta=d.row.inBytes-first.row.inBytes;
+    const delta=d.row.inBytes-first.row.inBytes;
     const stillNearZero=dt>0&&dt<=.5&&delta>=0&&delta/dt<=POLICY.near_zero_Bps;
-    const growthValid=this.continuous
-      ?(dt>0&&(delta>0||(dt<=.4&&delta>=0&&last.point.recently_productive===true&&last.point.state==='DOWNLOAD')))
-      :d.row.inBytes>first.row.inBytes;
+    const growthValid=this.continuous?(dt>0&&dt<=.5&&delta>0):d.row.inBytes>first.row.inBytes;
     if((rescue&&first.reason!==d.reason)||fingerprint(first.row)!==fingerprint(d.row)||
       (rescue?!stillNearZero:!growthValid))
       return {row:null,reason:'identity_changed_or_no_new_growth'};
-    if(!finite(nowMs)||nowMs-last.received_ms<0||nowMs-last.received_ms>250)
-      return {row:null,reason:'stale_before_dispatch'};
+    if(!nowValid)return {row:null,reason:'stale_before_dispatch'};
     return d;
   }
   afterAction(action,timeMs){
@@ -1336,8 +1432,18 @@ function restore(x){
   const p=new Pipeline(x.continuous?'continuous-v1':'review' in x?'long-v1':null,x.scope??null,x.slowBps??2000000);if(x.scope)p.explicitScope=true;if(!p.detector.restore(x.core))throw Error('snapshot_core');
   if('sampling' in x)p.enableWaitSampling(x.sampling);
   if(p.review){
-    const r=x.review;exact(r,[...Object.keys(p.review.s),...('successorFirstSeen' in r?['successorFirstSeen']:[])]);
-    if(!times(r,['actionAt','quietAt','emptyAt','emptyLast','entryAt'])||('successorFirstSeen' in r&&!(r.successorFirstSeen===null||finite(r.successorFirstSeen)))||typeof r.hadTarget!=='boolean'||!integer(r.rescues)||r.rescues>1||
+    const r=x.review;
+    const optKeys=['successorFirstSeen','postActionSeen','siblingFast','fastHistory'].filter(k=>k in r);
+    exact(r,[...Object.keys(p.review.s),...optKeys]);
+    if(!times(r,['actionAt','quietAt','emptyAt','emptyLast','entryAt'])||
+      ('successorFirstSeen' in r&&!(r.successorFirstSeen===null||finite(r.successorFirstSeen)))||
+      ('postActionSeen' in r&&(!r.postActionSeen||typeof r.postActionSeen!=='object'||Array.isArray(r.postActionSeen)||
+        Object.keys(r.postActionSeen).length>8||Object.values(r.postActionSeen).some(v=>!finite(v))))||
+      ('siblingFast' in r&&(!r.siblingFast||typeof r.siblingFast!=='object'||Array.isArray(r.siblingFast)||
+        Object.keys(r.siblingFast).length>8||Object.values(r.siblingFast).some(v=>!finite(v))))||
+      ('fastHistory' in r&&(!r.fastHistory||typeof r.fastHistory!=='object'||Array.isArray(r.fastHistory)||
+        Object.keys(r.fastHistory).length>8||Object.values(r.fastHistory).some(v=>!finite(v))))||
+      typeof r.hadTarget!=='boolean'||!integer(r.rescues)||r.rescues>1||
       !finite(r.progressSeconds)||r.progressSeconds<0||!integer(r.progressBytes)||
       typeof r.started!=='boolean'||typeof r.resumed!=='boolean'||
       ![null,'recovery_tracking_expired','successor_lost_or_ambiguous','successor_changed'].includes(r.disarmed)||
@@ -1428,25 +1534,45 @@ function observe(s,f,d,compact,pipeline){
     if(e.decisions.length>24){e.decisions.shift();e.decisionsDropped++;}
   }
   e.lastDecisionKey=key;
-  // Track sustained low-speed episodes (>=3s) suppressed without action.
-  const slowBps=pipeline?.slowBps??2000000,p=f.point;
-  const isLow=p.state==='DOWNLOAD'&&p.reliable_read===true&&Number.isFinite(p.phase_rate_Bps)&&p.phase_rate_Bps<slowBps;
+  // Track sustained low-speed episodes (>=3s) suppressed without action, per target.
   if(s.continuous){
-    if(isLow&&!d.row){
-      const ep=e.__lowEp;
-      if(!ep||ep.targetId!==(f.targetId??null)||ep.mainId!==p.main_id||t-ep.endMs>1500){
-        if(ep&&ep.endMs-ep.startMs>=3000)flushLowEpisode(e,ep);
-        e.__lowEp={startMs:t,endMs:t,targetId:f.targetId??null,mainId:p.main_id,minRateBps:Math.round(p.phase_rate_Bps),
-          maxShortRateBps:Number.isFinite(p.short_rate_Bps)?Math.round(p.short_rate_Bps):null,reasons:{[d.reason]:1}};
-      }else{
-        ep.endMs=t;ep.minRateBps=Math.min(ep.minRateBps,Math.round(p.phase_rate_Bps));
-        if(Number.isFinite(p.short_rate_Bps))ep.maxShortRateBps=Math.max(ep.maxShortRateBps??0,Math.round(p.short_rate_Bps));
-        ep.reasons[d.reason]=(ep.reasons[d.reason]||0)+1;
+    if(pipeline?.isTargetSet&&Array.isArray(pipeline.frames)){
+      for(let i=0;i<pipeline.frames.length;i++){
+        const tf=pipeline.frames[i];
+        let td=pipeline.decisions[i];
+        if(td?.row&&pipeline.globalActionAt!==null&&tf.time_s-pipeline.globalActionAt<5)
+          td={row:null,reason:'shared_reconnect_observation'};
+        observeLowSpeed(e,tf,td,pipeline.rules[i].slowBps);
       }
-    }else if(e.__lowEp){
-      if(!d.row&&e.__lowEp.endMs-e.__lowEp.startMs>=3000)flushLowEpisode(e,e.__lowEp);
-      delete e.__lowEp;
+    }else observeLowSpeed(e,f,d,pipeline?.slowBps??2000000);
+  }
+}
+function observeLowSpeed(e,f,d,slowBps){
+  const t=f.received_ms,p=f.point,tKey=f.targetId??'default';
+  if(!e.__lowEps)Object.defineProperty(e,'__lowEps',{value:Object.create(null),writable:true,configurable:true,enumerable:false});
+  const eps=e.__lowEps,ep=eps[tKey];
+  const isLow=p.state==='DOWNLOAD'&&p.reliable_read===true&&Number.isFinite(p.phase_rate_Bps)&&p.phase_rate_Bps<slowBps;
+  if(isLow&&!d?.row){
+    if(!ep||ep.mainId!==p.main_id||t-ep.endMs>1500){
+      if(ep&&ep.endMs-ep.startMs>=3000)flushLowEpisode(e,ep);
+      eps[tKey]={startMs:t,endMs:t,targetId:f.targetId??null,mainId:p.main_id,minRateBps:Math.round(p.phase_rate_Bps),
+        maxShortRateBps:Number.isFinite(p.short_rate_Bps)?Math.round(p.short_rate_Bps):null,reasons:{[d?.reason??'unknown']:1}};
+    }else{
+      ep.endMs=t;ep.minRateBps=Math.min(ep.minRateBps,Math.round(p.phase_rate_Bps));
+      if(Number.isFinite(p.short_rate_Bps))ep.maxShortRateBps=Math.max(ep.maxShortRateBps??0,Math.round(p.short_rate_Bps));
+      const r=d?.reason??'unknown';ep.reasons[r]=(ep.reasons[r]||0)+1;
     }
+  }else if(ep){
+    if(!d?.row&&ep.endMs-ep.startMs>=3000)flushLowEpisode(e,ep);
+    delete eps[tKey];
+  }
+}
+function flush(s){
+  const e=s.longEvidence;if(!e||!e.__lowEps)return;
+  for(const k of Object.keys(e.__lowEps)){
+    const ep=e.__lowEps[k];
+    if(ep&&ep.endMs-ep.startMs>=3000)flushLowEpisode(e,ep);
+    delete e.__lowEps[k];
   }
 }
 function flushLowEpisode(e,ep){
@@ -1497,7 +1623,7 @@ function validate(e){
     ('revalidateRejects' in e&&(!e.revalidateRejects||typeof e.revalidateRejects!=='object'||Array.isArray(e.revalidateRejects))))
     throw Error('invalid_long_evidence');
 }
-module.exports={fresh,observe,boundAction,retire,validate,recordRevalidateReject};
+module.exports={fresh,observe,boundAction,retire,validate,recordRevalidateReject,flush};
 
 };
 __factories["src/autonomous/diagnostics"]=function(module,exports,require){
@@ -1590,7 +1716,7 @@ function validate(e,samples){
 }
 class SamplingEvidence {
   constructor(state){
-    this.state=state;this.previous=null;this.open=null;
+    this.state=state;this.previous=null;this.previousRows=null;this.open=null;
     if(!state.samplingEvidence)state.samplingEvidence={version:1,waitPeriodMs:WAIT,
       baselineSamples:state.samples,totals:zero(),bins:[],resumes:[],resumesTotal:0,unmeasuredWaitExits:0};
     const last=state.samplingEvidence.resumes.at(-1);
@@ -1599,7 +1725,7 @@ class SamplingEvidence {
   }
   close(reason,t){
     if(this.open){this.open.endMs=Math.max(this.open.updatedMs,Math.round(t));this.open.endReason=reason;this.open=null;}
-    if(reason!=='quiet_again')this.previous=null;
+    if(reason!=='quiet_again'){this.previous=null;this.previousRows=null;}
   }
   observe(f,d){
     const e=this.state.samplingEvidence,t=Math.round(f.received_ms),start=t-Math.round(f.read_ms);
@@ -1611,27 +1737,41 @@ class SamplingEvidence {
       bin={index,startMs:t,endMs:t,counts:zero()};e.bins.push(bin);}
     bin.endMs=t;bin.counts[cell]++;e.totals[cell]++;
     const r=f.targets.length===1?f.targets[0]:null,p=this.previous;
+    const prevRows=this.previousRows;
+    const curRows=f.targets.length>1?new Map(f.targets.map(x=>[key(x),x.inBytes])):null;
     const same=!!(p&&r&&p.key===key(r));
     const reliable=same&&f.point.reliable_read===true&&f.read_ms<=250&&p.readMs<=250&&
       f.time_s*1000>p.midMs&&f.time_s*1000-p.midMs<=500+1e-6&&r.inBytes>=p.bytes;
-    if(this.open&&(!same||!reliable))this.close(same?'read_gap':'identity_changed',t);
+    const multiSame=!!(curRows&&prevRows&&f.targets.length===prevRows.map.size&&
+      f.targets.every(x=>prevRows.map.has(key(x))));
+    const multiReliable=multiSame&&f.point.reliable_read===true&&f.read_ms<=250&&prevRows.readMs<=250&&
+      f.time_s*1000>prevRows.midMs&&f.time_s*1000-prevRows.midMs<=500+1e-6&&
+      f.targets.every(x=>x.inBytes>=prevRows.map.get(key(x)));
+    const multiGrowth=multiReliable?f.targets.reduce((n,x)=>n+(x.inBytes-prevRows.map.get(key(x))),0):0;
+    const anySame=same||multiSame,anyReliable=reliable||multiReliable;
+    if(this.open&&(!anySame||!anyReliable))this.close(anySame?'read_gap':'identity_changed',t);
     if(f.sampling.periodMs===WAIT&&(f.sampling.intent!==null||f.sampling.guardStartMs===f.received_ms)){
-      if(!reliable)e.unmeasuredWaitExits++;
-      else if(r.inBytes>p.bytes){
-        // True growth began somewhere between these observations. The bound
-        // includes API read time; it is NOT an exact measured detection delay.
-        const event={sequence:++e.resumesTotal,lastUnchangedRead:[p.startMs,p.endMs],firstGrowthRead:[start,t],
-          observationBoundMs:t-p.startMs,growthBytes:r.inBytes-p.bytes,updatedMs:t,
-          firstFastReadMs:null,firstDownloadMs:null,guardUntilMs:null,firstEligibleMs:null,endMs:null,endReason:null};
-        e.resumes.push(event);if(e.resumes.length>MAX_RESUMES)e.resumes.shift();this.open=event;
+      if(!anyReliable)e.unmeasuredWaitExits++;
+      else {
+        const growth=reliable?r.inBytes-p.bytes:multiGrowth;
+        const prior=reliable?p:prevRows;
+        if(growth>0){
+          // True growth began somewhere between these observations. The bound
+          // includes API read time; it is NOT an exact measured detection delay.
+          const event={sequence:++e.resumesTotal,lastUnchangedRead:[prior.startMs,prior.endMs],firstGrowthRead:[start,t],
+            observationBoundMs:t-prior.startMs,growthBytes:growth,updatedMs:t,
+            firstFastReadMs:null,firstDownloadMs:null,guardUntilMs:null,firstEligibleMs:null,endMs:null,endReason:null};
+          e.resumes.push(event);if(e.resumes.length>MAX_RESUMES)e.resumes.shift();this.open=event;
+        }
       }
     }
     if(this.open){const a=this.open;a.updatedMs=t;
-      if(reliable&&f.sampling.periodMs===FAST&&a.firstFastReadMs===null)a.firstFastReadMs=t;
-      if(reliable&&f.point.state==='DOWNLOAD'&&a.firstDownloadMs===null)a.firstDownloadMs=t;
+      if(anyReliable&&f.sampling.periodMs===FAST&&a.firstFastReadMs===null)a.firstFastReadMs=t;
+      if(anyReliable&&f.point.state==='DOWNLOAD'&&a.firstDownloadMs===null)a.firstDownloadMs=t;
       if(f.sampling.guardUntilMs!==null&&f.sampling.guardUntilMs>=a.firstGrowthRead[1])a.guardUntilMs=Math.round(f.sampling.guardUntilMs);
       if(d.row&&a.firstEligibleMs===null)a.firstEligibleMs=t;}
     this.previous=r?{key:key(r),bytes:r.inBytes,startMs:start,endMs:t,midMs:f.time_s*1000,readMs:f.read_ms}:null;
+    this.previousRows=curRows?{map:curRows,startMs:start,endMs:t,midMs:f.time_s*1000,readMs:f.read_ms}:null;
   }
   planned(period,t){if(period===WAIT&&this.open)this.close('quiet_again',t);}
 }
@@ -1888,7 +2028,15 @@ class TargetSet{
   }
   revalidate(first,f,now){
     if(first.targetId!==undefined&&first.targetId!==f.targetId)return {row:null,reason:'target_changed_before_dispatch'};
-    const d=this.consider(f);return d.row?this.current.revalidate(first,f,now):d;
+    if(this.globalActionAt!==null&&f.time_s-this.globalActionAt<5)return {row:null,reason:'shared_reconnect_observation'};
+    return this.current.revalidate(first,f,now);
+  }
+  revalidateTarget(index,first,now){
+    const f=this.frames[index],p=this.pipelines[index];
+    if(!f||!p||(first.targetId!==undefined&&first.targetId!==f.targetId))
+      return {row:null,reason:'target_changed_before_dispatch'};
+    if(this.globalActionAt!==null&&f.time_s-this.globalActionAt<5)return {row:null,reason:'shared_reconnect_observation'};
+    return p.revalidate(first,f,now);
   }
   afterAction(a,t){
     if(a.targetId!==this.rules[this.active].id)throw Error('action_target_mismatch');
@@ -2114,7 +2262,7 @@ function validateHandoff(s,b){
   }
 }
 function start(o){
-  const b=o.binding,cont=b?.profile==='continuous-v1';let ended=false,owned=null,state=null,pipeline=null,pending=null,pendingByTarget=new Map(),token=0,lastClock=null,reservedPending=null;
+  const b=o.binding,cont=b?.profile==='continuous-v1';let ended=false,owned=null,state=null,pipeline=null,pending=null,pendingByTarget=new Map(),recentByTarget=new Map(),token=0,lastClock=null,reservedPending=null;
   const done=(reason,extra={})=>o.done({reason,...extra});
   if(!b||b.enabled!==true){done('disabled');return;}
   validate(b);const rules=targetRules(b);
@@ -2188,6 +2336,7 @@ function start(o){
     p.explicitScope=old.explicitScope;Object.assign(p.own,old.own);p.enableWaitSampling(old.sampling?.s??null);p.sampling.resetCadence();
     p.review.s={...old.review.s,disarmed:'successor_lost_or_ambiguous',successor:null,previous:null,
       quietAt:null,fast:null,hadTarget:ownPending,emptyAt:null,emptyLast:null,entryAt:null};
+    delete p.review.s.postActionSeen;delete p.review.s.siblingFast;delete p.review.s.fastHistory;
     if(ownPending)p.startup.afterAction(old.own.actionAt);
     return p;
   }
@@ -2227,6 +2376,8 @@ function start(o){
   },recovering?begin:null,cont&&same?{now}:null);
   if(!claim.accepted){done(claim.reason);return;}
   owned=claim.header;state=claim.state;
+  if(pipeline.isTargetSet&&state.recentTargetId&&Array.isArray(state.recent)&&state.recent.length)
+    recentByTarget.set(state.recentTargetId,state.recent.slice());
   if(cont&&parent.value&&state.generation>parent.value.generation+1)
     event('admission_slots_skipped',{fromGeneration:parent.value.generation,
       toGeneration:state.generation,skipped:state.generation-parent.value.generation-1});
@@ -2260,7 +2411,6 @@ function start(o){
     if(cont)continuous.pruneActions(state);
     state.pipeline=snapshots.capture(pipeline);state.updatedMs=now();
     if(state.longEvidence){
-      if(state.longEvidence.__lowEp)delete state.longEvidence.__lowEp;
       for(const a of state.actions)if(!a.__sealedExcerpt&&!a.detailRef)evidence.boundAction(a);
     }
     const raw=encode(state),savedBytes=byteLength(raw);if(savedBytes>MAX_STATE)throw Error('evidence_capacity');
@@ -2276,6 +2426,7 @@ function start(o){
     if(ended)return;ended=true;token++;pending=null;pendingByTarget.clear();
     if(reservedPending)cancelReservation('session_ended',false);
     samplingLog?.close('session_boundary',o.now());
+    if(state.longEvidence)evidence.flush(state);
     state.closed=true;state.terminal=!handoff;state.reason=reason;state.phase=handoff?'handoff':'ended';
     state.endedMs=o.now();state.sessionHistory.push({sessionId:o.sessionId,start:sessionStart,end:state.endedMs,reason});
     if(state.longEvidence&&state.sessionHistory.length>16){state.sessionHistory.shift();state.sessionHistoryDropped++;}
@@ -2323,7 +2474,9 @@ function start(o){
             a.effectConfirmedMs=ownFrame.received_ms;a.successors=[...replacement.growing];}
           const main=ownFrame.targets.find(r=>r.id===ownFrame.point.main_id);
           if(a.firstThresholdMs===null&&main&&replacement.allows(main)&&ownFrame.point.reliable_read&&
-            ownFrame.point.phase_rate_Bps>=pipeline.rules[i].slowBps)a.firstThresholdMs=ownFrame.received_ms;
+            ownFrame.point.phase_rate_Bps>=pipeline.rules[i].slowBps&&
+            (!cont||(ownFrame.received_ms-a.startedMs<=30000&&(a.followupEndMs===null||ownFrame.received_ms<a.followupEndMs))))
+            a.firstThresholdMs=ownFrame.received_ms;
           if(row[0]>a.startedMs&&row[0]-a.startedMs<=30000&&
             (a.followupEndMs===null||row[0]<a.followupEndMs)&&a.followup.length<102&&
             (!a.followup.length||row[0]-a.followup.at(-1)[0]>=390))a.followup.push(row);
@@ -2331,6 +2484,15 @@ function start(o){
       }
     }
     const row=compact(f);
+    if(pipeline.isTargetSet){
+      const activeIds=new Set(pipeline.rules.map(r=>r.id));
+      for(const k of recentByTarget.keys())if(!activeIds.has(k))recentByTarget.delete(k);
+      for(const tf of pipeline.frames){
+        let buf=recentByTarget.get(tf.targetId);
+        if(!buf){buf=[];recentByTarget.set(tf.targetId,buf);}
+        buf.push(compact(tf));if(buf.length>64)buf.shift();
+      }
+    }
     if(f.targetId&&state.recentTargetId!==f.targetId){state.recent=[];state.recentTargetId=f.targetId;}
     state.recent.push(row);if(state.recent.length>64)state.recent.shift();
     const a=state.actions.at(-1),replacement=pipeline.replacement;
@@ -2339,7 +2501,8 @@ function start(o){
       if(a.effectConfirmedMs===null&&replacement.absent>=2&&replacement.growing.size>0){
         a.effectConfirmedMs=f.received_ms;a.successors=[...replacement.growing];event('replacement_observed',{sequence:a.sequence});}
       const main=f.targets.find(r=>r.id===f.point.main_id);
-      if(a.firstThresholdMs===null&&main&&replacement.allows(main)&&f.point.reliable_read&&f.point.phase_rate_Bps>=pipeline.slowBps)
+      if(a.firstThresholdMs===null&&main&&replacement.allows(main)&&f.point.reliable_read&&f.point.phase_rate_Bps>=pipeline.slowBps&&
+        (!cont||(f.received_ms-a.startedMs<=30000&&(a.followupEndMs===null||f.received_ms<a.followupEndMs))))
         a.firstThresholdMs=f.received_ms;
     }
     for(const a of state.actions){
@@ -2379,7 +2542,7 @@ function start(o){
     if(t-f.received_ms>250){
       if(reservedPending.rechecks>=1){cancelReservation('fresh_measurement_unavailable');later(tick,100);return;}
       reservedPending.rechecks++;event('dispatch_refresh_required',{measurementAgeMs:t-f.received_ms});
-      pending=null;later(tick,1);return;
+      pending=null;pendingByTarget.clear();later(tick,1);return;
     }
     a.dispatchEvidence={receivedMs:f.received_ms,measurementAgeMs:t-f.received_ms,
       refreshed:reservedPending.rechecks>0,reservationToDispatchMs:t-a.reservedMs};
@@ -2400,7 +2563,10 @@ function start(o){
   }
   function action(f,d,first){
     if(!mayAct())return false;
-    const before=[];for(const r of state.recent)if(!before.length||r[0]-before.at(-1)[0]>=190)before.push(r);
+    const recentRows=(pipeline.isTargetSet&&f.targetId)
+      ?(recentByTarget.get(f.targetId)??(state.recentTargetId===f.targetId?state.recent:[]))
+      :state.recent;
+    const before=[];for(const r of recentRows)if(!before.length||r[0]-before.at(-1)[0]>=190)before.push(r);
     const a={sequence:state.invocations+1,...(f.targetId?{targetId:f.targetId}:{}),connection:{...d.row},pre_action_targets:f.targets,
       reservedMs:now(),startedMs:null,completedMs:null,status:'reserved_unknown',kind:b.mode,
       decision:{point:f.point,startup:f.startup,rearm:f.rearm,reason:d.reason,
@@ -2457,7 +2623,7 @@ function start(o){
         diagnostics.fault(state.diagnostics,'engine_rebaseline',state,end,'engine_changed_rebaseline',
           {observedEngine,lastCheckpointMs:lastPersistedMs});
         pipeline=rebaseline(pipeline,end);
-        state.streamId=observedEngine;pending=null;pendingByTarget.clear();
+        state.streamId=observedEngine;pending=null;pendingByTarget.clear();state.recent=[];recentByTarget.clear();
       }
       const hasDupRelevantId=relevant.some(r=>idCounts.get(r.id)>1);
       const ingestPayload=hasDupRelevantId||payload.requests.length>10000?payload:{requests:relevant};
@@ -2471,7 +2637,7 @@ function start(o){
           const a=state.actions.at(-1);
           if(a&&(!x.targetId||a.targetId===x.targetId)&&a.startedMs!==null&&a.followupEndMs===null)a.followupEndMs=end;
         }
-        state.recent=[];samplingLog?.close('identity_changed',end);
+        state.recent=[];recentByTarget.clear();samplingLog?.close('identity_changed',end);
         // A reservation may be waiting on its final freshness read. We know
         // this owner has not dispatched it; cancel without refund or replay.
         if(reservedPending){cancelReservation('identity_changed_before_dispatch',false);persist();}
@@ -2501,28 +2667,49 @@ function start(o){
       if(state.longEvidence)evidence.observe(state,f,d,compact(f),pipeline);
       if(reservedPending){
         const first=reservedPending.first;
-        const fresh=b.mode==='diagnostic'?(d.row&&fingerprint(first.row)===fingerprint(d.row)&&d.row.inBytes>first.row.inBytes?d:{row:null}):pipeline.revalidate(first,f,now());
-        if(fresh.row)dispatchReserved(f,fresh,first);
+        const idx=(pipeline.isTargetSet&&first.targetId)?pipeline.rules.findIndex(r=>r.id===first.targetId):-1;
+        const tf=(pipeline.isTargetSet&&first.targetId)?(idx>=0?pipeline.frames[idx]:null):f;
+        const checkFirst=cont?{...first,noDefer:true}:first;
+        const fresh=!tf?{row:null}:b.mode==='diagnostic'?(d.row&&fingerprint(first.row)===fingerprint(d.row)&&d.row.inBytes>first.row.inBytes?d:{row:null}):
+          (pipeline.isTargetSet&&idx>=0?pipeline.revalidateTarget(idx,checkFirst,now()):pipeline.revalidate(checkFirst,tf,now()));
+        if(fresh.row){if(pipeline.isTargetSet&&idx>=0)pipeline.active=idx;dispatchReserved(tf,fresh,first);}
         else {cancelReservation('refresh_no_longer_eligible');later(tick,100);}
         return;
       }
-      const targetKey=f.targetId??'default';
-      if(d.row&&mayAct()){
-        const prevPending=cont?pendingByTarget.get(targetKey)??null:pending;
-        if(prevPending){
-          const first=prevPending;
+      if(cont){
+        // Sweep every pending target on every tick so non-active targets never
+        // retain stale candidates across WAIT or keep WaitSampling stuck at 10 Hz.
+        const entries=[...pendingByTarget.entries()];
+        pendingByTarget.clear();
+        for(const [tKey,first] of entries){
+          const idx=pipeline.isTargetSet?pipeline.rules.findIndex(r=>r.id===tKey):-1;
+          const tf=pipeline.isTargetSet?(idx>=0?pipeline.frames[idx]:null):(tKey==='default'?f:null);
+          if(!tf){evidence.recordRevalidateReject(state,'target_retired_before_dispatch');continue;}
+          const checkNow=now();
+          if(checkNow-first.receivedMs>500){evidence.recordRevalidateReject(state,'stale_pending_candidate');continue;}
+          if(!mayAct()){evidence.recordRevalidateReject(state,'admission_not_allowed');continue;}
+          const fresh=pipeline.isTargetSet?pipeline.revalidateTarget(idx,first,checkNow):pipeline.revalidate(first,tf,checkNow);
+          if(fresh.row){
+            if(pipeline.isTargetSet)pipeline.active=idx;
+            if(action(tf,fresh,first))return;
+          }else if(fresh.defer){
+            pendingByTarget.set(tKey,first);
+          }else evidence.recordRevalidateReject(state,fresh.reason);
+        }
+        if(d.row&&mayAct()){
+          const tKey=f.targetId??'default';
+          if(!entries.some(([k])=>k===tKey))
+            pendingByTarget.set(tKey,{row:d.row,reason:d.reason,receivedMs:end,...(f.targetId?{targetId:f.targetId}:{})});
+        }
+      }else if(d.row&&mayAct()){
+        if(pending){
+          const first=pending;
           const fresh=b.mode==='diagnostic'?(fingerprint(first.row)===fingerprint(d.row)&&d.row.inBytes>first.row.inBytes?
             d:{row:null,reason:'diagnostic_revalidation_failed'}):pipeline.revalidate(first,f,now());
-          pending=null;if(cont)pendingByTarget.delete(targetKey);
+          pending=null;
           if(fresh.row&&action(f,fresh,first))return;
-          if(!fresh.row)evidence.recordRevalidateReject(state,fresh.reason);
-        }else{
-          const nextPending={row:d.row,reason:d.reason,receivedMs:end,...(f.targetId?{targetId:f.targetId}:{})};
-          if(cont)pendingByTarget.set(targetKey,nextPending);else pending=nextPending;
-        }
-      }else{
-        if(cont)pendingByTarget.delete(targetKey);else pending=null;
-      }
+        }else pending={row:d.row,reason:d.reason,receivedMs:end,...(f.targetId?{targetId:f.targetId}:{})};
+      }else pending=null;
       const anyPending=cont?(pendingByTarget.size>0?pendingByTarget.values().next().value:null):pending;
       // Continuous-only adaptive cadence. Revalidation and all recovery
       // stay fast; legacy finite profiles retain their original cadence.
