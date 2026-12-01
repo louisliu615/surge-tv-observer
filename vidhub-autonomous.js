@@ -1,4 +1,4 @@
-// Version 33570c25182612b3bd9c124ab3c68739a048a46aefab4bea97d7a4b3ef407c6b; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version 50216edd90567a416491764b35467488f53e8bc0cc96602743a8251db812c4f9; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="33570c25182612b3bd9c124ab3c68739a048a46aefab4bea97d7a4b3ef407c6b";
+const __codeId="50216edd90567a416491764b35467488f53e8bc0cc96602743a8251db812c4f9";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -2198,13 +2198,15 @@ function instanceId(rule,host){
 class PatternTargets extends TargetSet{
   constructor(profile,b){
     const configured=targetRules(b);
-    super(profile,{...b,targets:configured.filter(r=>r.host!==undefined)});
+    // The primary owns the initial clock. Instantiate all other endpoints on use
+    // so a newly configured host cannot displace a saved host during handoff.
+    super(profile,{...b,targets:[configured[0]]});
     this.isPatternTargets=true;this.configuredRules=configured;this.retiredObservedBytes=0;
   }
   ruleFor(host,port){return this.configuredRules.find(r=>matchesTarget(r,host,port));}
   addHost(host,port,present=new Set()){
     if(this.rules.some(r=>r.host===host&&r.port===port))return;
-    const rule=this.ruleFor(host,port);if(!rule||!rule.hostPattern)throw Error('unconfigured_target_host');
+    const rule=this.ruleFor(host,port);if(!rule)throw Error('unconfigured_target_host');
     if(this.rules.length>=4){
       // Bound memory. Retain the most recent action's policy and all currently
       // present endpoints. The new frame always establishes a fresh baseline.
@@ -2218,7 +2220,8 @@ class PatternTargets extends TargetSet{
       this.rules.splice(i,1);this.pipelines.splice(i,1);if(this.lastActionId>i)this.lastActionId--;
       this.active=0;this.cursor=0;
     }
-    const id=instanceId(rule,host);if(this.rules.some(r=>r.id===id))throw Error('target_instance_id_collision');
+    const id=rule.hostPattern?instanceId(rule,host):rule.id;
+    if(this.rules.some(r=>r.id===id))throw Error('target_instance_id_collision');
     const exact={id,host,port,slowBps:rule.slowBps};
     const p=new Pipeline(this.profile,scope(this,exact),rule.slowBps);p.explicitScope=true;
     if(this.pipelines.every(p=>p.sampling))p.enableWaitSampling();
@@ -2252,7 +2255,7 @@ class PatternTargets extends TargetSet{
     for(const r of p.rules){const configured=rules.find(c=>matchesTarget(c,r.host,r.port));
       if(!configured||r.slowBps!==configured.slowBps||
         r.id!==(configured.hostPattern?instanceId(configured,r.host):configured.id))throw Error('pattern_snapshot_scope_changed');}
-    for(const r of rules.filter(r=>r.host!==undefined))if(!p.rules.some(x=>x.id===r.id&&x.host===r.host))
+    if(p.rules[0].id!==rules[0].id||p.rules[0].host!==rules[0].host)
       throw Error('pattern_snapshot_missing_exact_target');
     Object.setPrototypeOf(p,PatternTargets.prototype);p.isPatternTargets=true;p.configuredRules=rules;
     p.retiredObservedBytes=patternTargets.retiredObservedBytes;return p;
