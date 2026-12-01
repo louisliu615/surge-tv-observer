@@ -1,4 +1,4 @@
-// Version a235a728d31b4ee87c087d285bbe8a89d22e1a5f1bf03d3207eaf8fe6e5630b5; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version 33570c25182612b3bd9c124ab3c68739a048a46aefab4bea97d7a4b3ef407c6b; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="a235a728d31b4ee87c087d285bbe8a89d22e1a5f1bf03d3207eaf8fe6e5630b5";
+const __codeId="33570c25182612b3bd9c124ab3c68739a048a46aefab4bea97d7a4b3ef407c6b";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -696,14 +696,16 @@ class RecoveryReview {
     }
     if(action.pre_action_targets.length!==1)this.s.disarmed='successor_lost_or_ambiguous';
   }
-  ingest(f,connRates=null){
+  clearAbsence(){this.s.emptyAt=null;this.s.emptyLast=null;}
+  ingest(f,connRates=null,maxEmptyGap=1.5){
     const s=this.s,p=f.point,t=f.time_s;
-    // Absence polling is 1 Hz, outside the speed detector's 0.5 s limit.
+    // Absence polling is outside the speed detector's 0.5 s limit.
     // Observe absence explicitly so a later viewing session still gets its
     // existing four seconds from first appearance. Continuous ID churn does not.
     if(f.read_ms<=250&&f.targets.length===0){
-      if(s.emptyLast===null||t-s.emptyLast>1.5)s.emptyAt=t;
+      if(s.emptyLast===null||t-s.emptyLast>maxEmptyGap)s.emptyAt=t;
       s.emptyLast=t;
+      if(this.continuous&&s.emptyLast-s.emptyAt>=.6)s.hadTarget=false;
     }else if(f.targets.length){
       const ownPending=s.actionAt!==null&&!s.started&&!s.disarmed&&t-s.actionAt<=DEFAULTS.tracking_s;
       if(!ownPending&&(!s.hadTarget||(s.emptyAt!==null&&s.emptyLast-s.emptyAt>=.6)))s.entryAt=t;
@@ -856,9 +858,20 @@ __factories["src/policy/wait-sampling"]=function(module,exports,require){
 'use strict';
 // Continuous runtime only. Dwell is ephemeral; a lost WAIT and its one-shot
 // measurement bound are durable. This is not a player buffer-watermark signal.
-const FAST=100,WAIT=250,ABSENT=1000,DWELL=1000;
-const CRUISE_DWELL=400;
+const FAST=100,WAIT=250,ABSENT=2500,DWELL=400;
+const CRUISE_DWELL=400,ABSENT_DWELL=5000;
 const fp=r=>`${r.id}/${r.started}/${r.engine}`;
+function multiId(targets){
+  const raw=targets.map(fp).sort().join(',');
+  if(raw.length<150)return raw;
+  let h1=2166136261,h2=0x9e3779b1;
+  for(let i=0;i<raw.length;i++){
+    const c=raw.charCodeAt(i);
+    h1=Math.imul(h1^c,16777619);
+    h2=Math.imul(h2^(c+i),2246822519);
+  }
+  return `multi:${targets.length}:${(h1>>>0).toString(16).padStart(8,'0')}-${(h2>>>0).toString(16).padStart(8,'0')}`;
+}
 const finite=x=>typeof x==='number'&&Number.isFinite(x);
 const fresh=()=>({version:1,intent:null,identity:null,growthUpperMs:null,newSeenMs:null,newSeenKey:null,
   guardStartMs:null,guardUntilMs:null});
@@ -878,13 +891,15 @@ class WaitSampling {
     return {...s};
   }
   resetCadence(markLost=true){
-    this.previous=null;this.previousRows=null;this.stableSince=null;this.cruiseSince=null;this.fastReads=0;this.periodMs=FAST;this.coarseRead=false;this.unchanged=false;
+    this.previous=null;this.previousRows=null;this.stableSince=null;this.cruiseSince=null;this.lastTargetAt=null;this.fastReads=0;this.periodMs=FAST;this.coarseRead=false;this.wasWaiting=false;this.unchanged=false;
     // A handoff must not forget a coarse interval that might contain growth.
     if(markLost&&this.s.intent!==null)this.s.intent='uncertain';
   }
+  seedLastTarget(ms){this.lastTargetAt=finite(ms)&&ms>=0?ms:null;}
   lost(){if(this.s.intent!==null)this.s.intent='uncertain';this.s.newSeenMs=null;this.s.newSeenKey=null;
-    this.previousRows=null;this.stableSince=null;this.cruiseSince=null;this.fastReads=0;this.periodMs=FAST;}
+    this.previousRows=null;this.stableSince=null;this.cruiseSince=null;this.fastReads=0;this.periodMs=FAST;this.wasWaiting=false;}
   afterAction(){this.s=fresh();this.resetCadence();}
+  get coarseWait(){return this.periodMs===WAIT&&this.s.intent==='waiting';}
   ingest(f){
     const s=this.s,t=f.time_s*1000,row=f.targets.length===1?f.targets[0]:null,old=this.previous;
     const oldRows=this.previousRows;
@@ -904,6 +919,7 @@ class WaitSampling {
       f.targets.some(r=>r.inBytes>oldRows.map.get(fp(r)));
     this.unchanged=!!((reliable&&row.inBytes===old.bytes)||multiUnchanged);
     this.coarseRead=this.periodMs===WAIT;
+    this.wasWaiting=this.coarseWait;
     if(this.periodMs===FAST)this.fastReads++;
     if(s.intent!==null){
       if(f.targets.length>1){
@@ -927,11 +943,13 @@ class WaitSampling {
         s.intent=null;s.identity=null;s.growthUpperMs=null;s.newSeenMs=null;s.newSeenKey=null;
       }
     }
+    if(f.targets.length>0)this.lastTargetAt=t;
+    else if(this.lastTargetAt!==null&&t-this.lastTargetAt>=ABSENT_DWELL-1e-6)this.lastTargetAt=null;
     this.previous=row?{key:fp(row),bytes:row.inBytes,time:t,readMs:f.read_ms}:null;
     this.previousRows=f.targets.length?{map:curRows,time:t,readMs:f.read_ms}:null;
     return this.view(f);
   }
-  view(f){return {periodMs:this.periodMs,coarseRead:!!this.coarseRead,intent:this.s.intent,
+  view(f){return {periodMs:this.periodMs,coarseRead:!!this.coarseRead,fromWait:!!this.wasWaiting,intent:this.s.intent,
     guardStartMs:this.s.guardStartMs,guardUntilMs:this.s.guardUntilMs,
     remainingMs:this.s.guardUntilMs===null?0:Math.max(0,this.s.guardUntilMs-f.time_s*1000)};}
   filter(f,d){
@@ -943,12 +961,13 @@ class WaitSampling {
     return d;
   }
   next(f,pipeline,pending){
+    this.confirmedQuiet=false;
     const s=this.s,r=pipeline.review?.s,p=f.point;
     const ownPending=r&&r.actionAt!==null&&!r.resumed&&!r.disarmed;
     const entryPending=r&&r.entryAt!=null&&f.time_s-r.entryAt<4;
-    const waitId=f.targets.length===1?fp(f.targets[0]):f.targets.length>1?f.targets.map(fp).sort().join(','):null;
+    const waitId=f.targets.length===1?fp(f.targets[0]):f.targets.length>1?multiId(f.targets):null;
     const safe=this.unchanged&&waitId!==null&&waitId.length<150&&p.state==='WAIT'&&p.protected===false&&
-      f.startup.waiting&&!f.startup.awaiting_own_successor&&f.startup.remaining_s===0&&
+      f.startup.waiting&&!f.startup.awaiting_own_successor&&
       f.rearm.window_remaining_s===0&&!ownPending&&!entryPending&&!pending&&
       (s.guardUntilMs===null||f.time_s*1000>=s.guardUntilMs);
     if(safe){
@@ -958,15 +977,16 @@ class WaitSampling {
         // Reliable quiet re-established: an isolated pulse cannot consume a
         // later download's origin. Only renewed confirmed WAIT rearms this.
         s.intent='waiting';s.identity=waitId;s.growthUpperMs=null;s.newSeenMs=null;s.newSeenKey=null;
+        this.confirmedQuiet=true;
         this.periodMs=WAIT;return WAIT;
       }
     }else this.stableSince=null;
-    // Safe 4 Hz cruise during sustained high-speed download (>=2.5x slowBps) or
+    // Safe 4 Hz cruise during sustained healthy download (>=1.75x slowBps, short >=1.5x) or
     // the mid-portion of a fixed rearm guard (>1.5s remaining). Never sets WAIT intent.
     const slowBps=pipeline.slowBps??2000000;
     const highSpeed=f.targets.length>=1&&p.state==='DOWNLOAD'&&p.protected===false&&p.reliable_read===true&&
-      finite(p.phase_rate_Bps)&&p.phase_rate_Bps>=slowBps*2.5&&
-      (p.short_rate_Bps===null||p.short_rate_Bps===undefined||(finite(p.short_rate_Bps)&&p.short_rate_Bps>=slowBps*2))&&
+      finite(p.phase_rate_Bps)&&p.phase_rate_Bps>=slowBps*1.75&&
+      (p.short_rate_Bps===null||p.short_rate_Bps===undefined||(finite(p.short_rate_Bps)&&p.short_rate_Bps>=slowBps*1.5))&&
       !ownPending&&!pending&&s.intent===null;
     if(highSpeed){
       if(this.cruiseSince===null)this.cruiseSince=f.time_s*1000;
@@ -976,7 +996,12 @@ class WaitSampling {
       !ownPending&&!pending&&s.intent===null&&
       f.rearm.window_remaining_s>1.5&&f.rearm.window_remaining_s<4.6;
     if(earlyGuard){this.periodMs=WAIT;return WAIT;}
-    this.periodMs=f.targets.length?FAST:ABSENT;return this.periodMs;
+    if(!f.targets.length){
+      if(f.rearm.window_remaining_s>0){this.periodMs=FAST;return FAST;}
+      if(this.lastTargetAt!==null&&f.time_s*1000-this.lastTargetAt<ABSENT_DWELL-1e-6){this.periodMs=WAIT;return WAIT;}
+      this.periodMs=ABSENT;return ABSENT;
+    }
+    this.periodMs=FAST;return FAST;
   }
 }
 module.exports={WaitSampling,FAST,WAIT,ABSENT,DWELL};
@@ -990,7 +1015,7 @@ const {create}=require('./core/adapter');
 const {RetryRearm}=require('./policy/retry-rearm-policy');
 const {DownloadStartup}=require('./policy/download-startup-policy');
 const {RecoveryReview}=require('./policy/recovery-review-policy');
-const {WaitSampling}=require('./policy/wait-sampling');
+const {WaitSampling,ABSENT}=require('./policy/wait-sampling');
 const finite=x=>typeof x==='number'&&Number.isFinite(x);
 const integer=x=>Number.isSafeInteger(x)&&x>=0;
 const POLICY=Object.freeze({startup_s:4,near_zero_Bps:40960,quiet_window_s:.4,quiet_confirm_s:.6});
@@ -1105,6 +1130,7 @@ class Pipeline{
     });
     const changes=targets.filter(r=>this.seen.has(r.id)&&this.seen.get(r.id)!==fingerprint(r))
       .map(r=>({id:r.id,previous:this.seen.get(r.id),current:fingerprint(r)}));
+    const lostCoarseWait=changes.length>0&&this.sampling?.coarseWait;
     if(changes.length){
       if(!this.continuous)throw Error('reused_connection_identity');
       this.rebaselineIdentity(endMs);
@@ -1126,10 +1152,16 @@ class Pipeline{
       if(this.review){const present=new Set(targets.map(fingerprint));
         this.replacement.growing=new Set([...this.replacement.growing].filter(k=>present.has(k)));}
     }
-    if(this.review)this.review.ingest(frame,this.continuous?this.detector.lastConnRates:null);
-    if(this.sampling)frame.sampling=this.sampling.ingest(frame);
+    const emptyGapS=this.sampling?(this.sampling.periodMs===ABSENT||this.sampling.fastReads===0?ABSENT/1000+.5:1.5):1.5;
+    if(this.review)this.review.ingest(frame,this.continuous?this.detector.lastConnRates:null,emptyGapS);
+    if(this.sampling){
+      frame.sampling=this.sampling.ingest(frame);
+      // Identity rebaseline discarded the old sampler before this frame was measured.
+      if(lostCoarseWait)frame.sampling.fromWait=true;
+    }
     return frame;
   }
+  clearAbsence(){this.review?.clearAbsence();}
   rebaselineIdentity(nowMs){
     // No old rate/startup/replacement evidence may cross a changed identity.
     // Preserve cumulative bytes and own-action clocks, including the 5 s gate.
@@ -1505,14 +1537,42 @@ const {byteLength}=require('../core/runner');
 const {explain}=require('../policy/decision-evidence');
 const fresh=()=>({version:1,timeline:[],decisions:[],decisionsDropped:0,lastDecisionKey:null,
   lastObservedBytes:0,retiredGenerations:0,generations:[],maxSavedBytes:0});
-function observe(s,f,d,compact,pipeline){
+const integer=x=>Number.isSafeInteger(x)&&x>=0;
+function readBucket(ms){return ms<=10?0:ms<=25?1:ms<=50?2:ms<=100?3:4;}
+function currentBin(s,t){
+  const e=s.longEvidence;if(!e||!e.timeline.length)return null;
+  const bin=e.timeline.at(-1),index=Math.floor((t-s.runStartedMs)/300000);
+  return bin.index===index?bin:null;
+}
+function notePersistStart(s,t){
+  const e=s.longEvidence;if(!e||!s.continuous)return;
+  if(!e.persistStats)e.persistStats={count:0,timedCount:0,msSum:0,maxMs:0};
+  if(e.persistStats.timedCount===undefined)e.persistStats.timedCount=0;
+  e.persistStats.count++;
+  const bin=currentBin(s,t);
+  if(bin)bin.persistCount=(bin.persistCount??0)+1;
+}
+function notePersistDuration(s,t,ms){
+  const e=s.longEvidence;if(!e||!s.continuous)return;
+  const d=Math.max(0,Math.round(Number.isFinite(ms)?ms:0));
+  if(!e.persistStats)e.persistStats={count:0,timedCount:0,msSum:0,maxMs:0};
+  e.persistStats.timedCount=(e.persistStats.timedCount??0)+1;
+  e.persistStats.msSum+=d;e.persistStats.maxMs=Math.max(e.persistStats.maxMs,d);
+  const bin=currentBin(s,t);
+  if(bin){
+    bin.persistTimedCount=(bin.persistTimedCount??0)+1;
+    bin.persistMsSum=(bin.persistMsSum??0)+d;bin.maxPersistMs=Math.max(bin.maxPersistMs??0,d);
+  }
+}
+function observe(s,f,d,compact,pipeline,meta=null){
   const e=s.longEvidence,t=f.received_ms,index=Math.floor((t-s.runStartedMs)/300000);
   let bin=e.timeline.at(-1);
   if(!bin||bin.index!==index){
     if(s.continuous){e.timeline=e.timeline.filter(b=>b.index>index-288);}
     else if(e.timeline.length>=291)throw Error('timeline_capacity');
     bin={...(f.targetId?{rateScope:'selected_target'}:{}),index,startMs:t,endMs:t,samples:0,bytes:0,download:0,waiting:0,uncertain:0,
-      eligible:0,maxRate:0,rateSum:0,rateSamples:0,maxReadMs:0};e.timeline.push(bin);
+      eligible:0,maxRate:0,rateSum:0,rateSamples:0,maxReadMs:0,
+      ...(s.continuous?{readMsSum:0,readMsBuckets:[0,0,0,0,0],maxActiveReqs:0}:{})};e.timeline.push(bin);
   }
   bin.endMs=t;bin.samples++;bin.bytes+=Math.max(0,f.point.observed_received_bytes-e.lastObservedBytes);
   e.lastObservedBytes=f.point.observed_received_bytes;
@@ -1522,6 +1582,13 @@ function observe(s,f,d,compact,pipeline){
     bin.maxRate=Math.max(bin.maxRate,f.point.phase_rate_Bps);bin.rateSum+=f.point.phase_rate_Bps;bin.rateSamples++;
   }
   bin.maxReadMs=Math.max(bin.maxReadMs,f.read_ms);
+  if(s.continuous){
+    const rm=Math.max(0,Math.round(Number.isFinite(f.read_ms)?f.read_ms:0));
+    bin.readMsSum=(bin.readMsSum??0)+rm;
+    if(!Array.isArray(bin.readMsBuckets))bin.readMsBuckets=[0,0,0,0,0];
+    bin.readMsBuckets[readBucket(rm)]++;
+    if(meta&&integer(meta.activeReqs))bin.maxActiveReqs=Math.max(bin.maxActiveReqs??0,meta.activeReqs);
+  }
   // Bounded excerpts include protected candidates, not just dispatched actions.
   const coreRecovery=['start_one_recovery_observation','bounded_recovery_observation'].includes(f.point.decision_reason);
   const interesting=coreRecovery||f.point.candidate||d.row||['start_executor_recovery_observation',
@@ -1620,10 +1687,22 @@ function validate(e){
     !['decisionsDropped','retiredGenerations','maxSavedBytes','lastObservedBytes'].every(k=>Number.isFinite(e[k])&&e[k]>=0)||
     ('suppressedLowSpeed' in e&&(!Array.isArray(e.suppressedLowSpeed)||e.suppressedLowSpeed.length>24))||
     ('suppressedLowSpeedDropped' in e&&!(Number.isSafeInteger(e.suppressedLowSpeedDropped)&&e.suppressedLowSpeedDropped>=0))||
-    ('revalidateRejects' in e&&(!e.revalidateRejects||typeof e.revalidateRejects!=='object'||Array.isArray(e.revalidateRejects))))
+    ('revalidateRejects' in e&&(!e.revalidateRejects||typeof e.revalidateRejects!=='object'||Array.isArray(e.revalidateRejects)))||
+    ('persistStats' in e&&(!e.persistStats||typeof e.persistStats!=='object'||Array.isArray(e.persistStats)||
+      !['count','msSum','maxMs'].every(k=>integer(e.persistStats[k]))||
+      ('timedCount' in e.persistStats&&(!integer(e.persistStats.timedCount)||e.persistStats.timedCount>e.persistStats.count))))||
+    e.timeline.some(b=>
+      ('readMsSum' in b&&!integer(b.readMsSum))||
+      ('readMsBuckets' in b&&(!Array.isArray(b.readMsBuckets)||b.readMsBuckets.length!==5||!b.readMsBuckets.every(integer)))||
+      ('maxActiveReqs' in b&&!integer(b.maxActiveReqs))||
+      ('persistCount' in b&&!integer(b.persistCount))||
+      ('persistTimedCount' in b&&!integer(b.persistTimedCount))||
+      ('persistMsSum' in b&&!integer(b.persistMsSum))||
+      ('maxPersistMs' in b&&!integer(b.maxPersistMs))))
     throw Error('invalid_long_evidence');
 }
-module.exports={fresh,observe,boundAction,retire,validate,recordRevalidateReject,flush};
+module.exports={fresh,observe,boundAction,retire,validate,recordRevalidateReject,flush,
+  notePersistStart,notePersistDuration};
 
 };
 __factories["src/autonomous/diagnostics"]=function(module,exports,require){
@@ -1712,22 +1791,30 @@ function validate(e,samples){
       !['firstFastReadMs','firstDownloadMs','guardUntilMs','firstEligibleMs','endMs'].every(k=>
         r[k]===null||integer(r[k])&&r[k]>=r.firstGrowthRead[1])||
       ![null,'quiet_again','identity_changed','read_gap','action','session_boundary','read_failure'].includes(r.endReason)||
+      ('targetId' in r&&(typeof r.targetId!=='string'||!r.targetId.length||r.targetId.length>64))||
       ((r.endMs===null)!==(r.endReason===null))))throw Error('invalid_sampling_evidence');
 }
 class SamplingEvidence {
   constructor(state){
-    this.state=state;this.previous=null;this.previousRows=null;this.open=null;
+    this.state=state;this.previous=null;this.previousRows=null;this.prevByTarget=new Map();this.prevRowsByTarget=new Map();this.openByTarget=new Map();
     if(!state.samplingEvidence)state.samplingEvidence={version:1,waitPeriodMs:WAIT,
       baselineSamples:state.samples,totals:zero(),bins:[],resumes:[],resumesTotal:0,unmeasuredWaitExits:0};
-    const last=state.samplingEvidence.resumes.at(-1);
     // A new session has no adjacent raw observations; never bridge the gap.
-    if(last&&last.endMs===null){last.endMs=last.updatedMs;last.endReason='session_boundary';}
+    for(const r of state.samplingEvidence.resumes)if(r.endMs===null){r.endMs=r.updatedMs;r.endReason='session_boundary';}
   }
-  close(reason,t){
-    if(this.open){this.open.endMs=Math.max(this.open.updatedMs,Math.round(t));this.open.endReason=reason;this.open=null;}
-    if(reason!=='quiet_again'){this.previous=null;this.previousRows=null;}
+  close(reason,t,targetId=null){
+    const stamp=Math.round(t);
+    if(targetId!==null){
+      const open=this.openByTarget.get(targetId);
+      if(open){open.endMs=Math.max(open.updatedMs,stamp);open.endReason=reason;this.openByTarget.delete(targetId);}
+      if(reason!=='quiet_again'){this.prevByTarget.delete(targetId);this.prevRowsByTarget.delete(targetId);}
+      return;
+    }
+    for(const open of this.openByTarget.values()){open.endMs=Math.max(open.updatedMs,stamp);open.endReason=reason;}
+    this.openByTarget.clear();
+    if(reason!=='quiet_again'){this.previous=null;this.previousRows=null;this.prevByTarget.clear();this.prevRowsByTarget.clear();}
   }
-  observe(f,d){
+  observe(f,d,pipeline=null){
     const e=this.state.samplingEvidence,t=Math.round(f.received_ms),start=t-Math.round(f.read_ms);
     const cadence=[FAST,WAIT,ABSENT].indexOf(f.sampling.periodMs);
     if(cadence<0)throw Error('unknown_sampling_cadence');
@@ -1736,44 +1823,72 @@ class SamplingEvidence {
     if(!bin||bin.index!==index){e.bins=e.bins.filter(b=>b.index>index-MAX_BINS);
       bin={index,startMs:t,endMs:t,counts:zero()};e.bins.push(bin);}
     bin.endMs=t;bin.counts[cell]++;e.totals[cell]++;
-    const r=f.targets.length===1?f.targets[0]:null,p=this.previous;
-    const prevRows=this.previousRows;
-    const curRows=f.targets.length>1?new Map(f.targets.map(x=>[key(x),x.inBytes])):null;
-    const same=!!(p&&r&&p.key===key(r));
-    const reliable=same&&f.point.reliable_read===true&&f.read_ms<=250&&p.readMs<=250&&
-      f.time_s*1000>p.midMs&&f.time_s*1000-p.midMs<=500+1e-6&&r.inBytes>=p.bytes;
-    const multiSame=!!(curRows&&prevRows&&f.targets.length===prevRows.map.size&&
-      f.targets.every(x=>prevRows.map.has(key(x))));
-    const multiReliable=multiSame&&f.point.reliable_read===true&&f.read_ms<=250&&prevRows.readMs<=250&&
-      f.time_s*1000>prevRows.midMs&&f.time_s*1000-prevRows.midMs<=500+1e-6&&
-      f.targets.every(x=>x.inBytes>=prevRows.map.get(key(x)));
-    const multiGrowth=multiReliable?f.targets.reduce((n,x)=>n+(x.inBytes-prevRows.map.get(key(x))),0):0;
-    const anySame=same||multiSame,anyReliable=reliable||multiReliable;
-    if(this.open&&(!anySame||!anyReliable))this.close(anySame?'read_gap':'identity_changed',t);
-    if(f.sampling.periodMs===WAIT&&(f.sampling.intent!==null||f.sampling.guardStartMs===f.received_ms)){
-      if(!anyReliable)e.unmeasuredWaitExits++;
-      else {
-        const growth=reliable?r.inBytes-p.bytes:multiGrowth;
-        const prior=reliable?p:prevRows;
-        if(growth>0){
-          // True growth began somewhere between these observations. The bound
-          // includes API read time; it is NOT an exact measured detection delay.
-          const event={sequence:++e.resumesTotal,lastUnchangedRead:[prior.startMs,prior.endMs],firstGrowthRead:[start,t],
-            observationBoundMs:t-prior.startMs,growthBytes:growth,updatedMs:t,
-            firstFastReadMs:null,firstDownloadMs:null,guardUntilMs:null,firstEligibleMs:null,endMs:null,endReason:null};
-          e.resumes.push(event);if(e.resumes.length>MAX_RESUMES)e.resumes.shift();this.open=event;
+    const frames=pipeline?.isTargetSet?pipeline.frames:[f];
+    if(pipeline?.isTargetSet){
+      if(pipeline.evictedWaitExits>0)e.unmeasuredWaitExits+=pipeline.evictedWaitExits;
+      const activeIds=new Set(frames.map(x=>x.targetId??'default'));
+      for(const k of [...this.openByTarget.keys()])if(!activeIds.has(k))this.close('identity_changed',t,k);
+      for(const k of this.prevByTarget.keys())if(!activeIds.has(k))this.prevByTarget.delete(k);
+      for(const k of this.prevRowsByTarget.keys())if(!activeIds.has(k))this.prevRowsByTarget.delete(k);
+    }
+    for(let fi=0;fi<frames.length;fi++){
+      const tf=frames[fi],tid=tf.targetId??'default';
+      const td=pipeline?.isTargetSet?(pipeline.decisions?.[fi]??{row:null}):d;
+      const r=tf.targets.length===1?tf.targets[0]:null,p=this.prevByTarget.get(tid)??null;
+      const prevRows=this.prevRowsByTarget.get(tid)??null;
+      const curRows=tf.targets.length>1?new Map(tf.targets.map(x=>[key(x),x.inBytes])):null;
+      const same=!!(p&&r&&p.key===key(r));
+      const reliable=same&&tf.point.reliable_read===true&&tf.read_ms<=250&&p.readMs<=250&&
+        tf.time_s*1000>p.midMs&&tf.time_s*1000-p.midMs<=500+1e-6&&r.inBytes>=p.bytes;
+      const multiSame=!!(curRows&&prevRows&&tf.targets.length===prevRows.map.size&&
+        tf.targets.every(x=>prevRows.map.has(key(x))));
+      const multiReliable=multiSame&&tf.point.reliable_read===true&&tf.read_ms<=250&&prevRows.readMs<=250&&
+        tf.time_s*1000>prevRows.midMs&&tf.time_s*1000-prevRows.midMs<=500+1e-6&&
+        tf.targets.every(x=>x.inBytes>=prevRows.map.get(key(x)));
+      const multiGrowth=multiReliable?tf.targets.reduce((n,x)=>n+(x.inBytes-prevRows.map.get(key(x))),0):0;
+      const anySame=same||multiSame,anyReliable=reliable||multiReliable;
+      if(this.openByTarget.has(tid)&&(!anySame||!anyReliable))this.close(anySame?'read_gap':'identity_changed',t,tid);
+      const fromWait=tf.sampling.fromWait!==undefined?tf.sampling.fromWait:
+        (tf.sampling.periodMs===WAIT&&(tf.sampling.intent!==null||tf.sampling.guardStartMs===tf.received_ms));
+      if(fromWait){
+        if(!anyReliable)e.unmeasuredWaitExits++;
+        else {
+          const growth=reliable?r.inBytes-p.bytes:multiGrowth;
+          const prior=reliable?p:prevRows;
+          if(growth>0){
+            // True growth began somewhere between these observations. The bound
+            // includes API read time; it is NOT an exact measured detection delay.
+            const event={sequence:++e.resumesTotal,...(tf.targetId?{targetId:tf.targetId}:{}),
+              lastUnchangedRead:[prior.startMs,prior.endMs],firstGrowthRead:[start,t],
+              observationBoundMs:t-prior.startMs,growthBytes:growth,updatedMs:t,
+              firstFastReadMs:null,firstDownloadMs:null,guardUntilMs:null,firstEligibleMs:null,endMs:null,endReason:null};
+            e.resumes.push(event);if(e.resumes.length>MAX_RESUMES)e.resumes.shift();
+            const existing=this.openByTarget.get(tid);
+            if(existing){existing.endMs=Math.max(existing.updatedMs,t);existing.endReason='identity_changed';}
+            this.openByTarget.set(tid,event);
+          }
         }
       }
+      const open=this.openByTarget.get(tid);
+      if(open){open.updatedMs=t;
+        if(anyReliable&&f.sampling.periodMs===FAST&&open.firstFastReadMs===null)open.firstFastReadMs=t;
+        if(anyReliable&&tf.point.state==='DOWNLOAD'&&open.firstDownloadMs===null)open.firstDownloadMs=t;
+        if(tf.sampling.guardUntilMs!==null&&tf.sampling.guardUntilMs>=open.firstGrowthRead[1])open.guardUntilMs=Math.round(tf.sampling.guardUntilMs);
+        if(td.row&&open.firstEligibleMs===null)open.firstEligibleMs=t;}
+      const nextPrev=r?{key:key(r),bytes:r.inBytes,startMs:start,endMs:t,midMs:tf.time_s*1000,readMs:tf.read_ms}:null;
+      const nextPrevRows=curRows?{map:curRows,startMs:start,endMs:t,midMs:tf.time_s*1000,readMs:tf.read_ms}:null;
+      if(nextPrev)this.prevByTarget.set(tid,nextPrev);else this.prevByTarget.delete(tid);
+      if(nextPrevRows)this.prevRowsByTarget.set(tid,nextPrevRows);else this.prevRowsByTarget.delete(tid);
+      if(tf===f||!pipeline?.isTargetSet){this.previous=nextPrev;this.previousRows=nextPrevRows;}
     }
-    if(this.open){const a=this.open;a.updatedMs=t;
-      if(anyReliable&&f.sampling.periodMs===FAST&&a.firstFastReadMs===null)a.firstFastReadMs=t;
-      if(anyReliable&&f.point.state==='DOWNLOAD'&&a.firstDownloadMs===null)a.firstDownloadMs=t;
-      if(f.sampling.guardUntilMs!==null&&f.sampling.guardUntilMs>=a.firstGrowthRead[1])a.guardUntilMs=Math.round(f.sampling.guardUntilMs);
-      if(d.row&&a.firstEligibleMs===null)a.firstEligibleMs=t;}
-    this.previous=r?{key:key(r),bytes:r.inBytes,startMs:start,endMs:t,midMs:f.time_s*1000,readMs:f.read_ms}:null;
-    this.previousRows=curRows?{map:curRows,startMs:start,endMs:t,midMs:f.time_s*1000,readMs:f.read_ms}:null;
   }
-  planned(period,t){if(period===WAIT&&this.open)this.close('quiet_again',t);}
+  planned(pipeline,t){
+    if(!this.openByTarget.size)return;
+    if(pipeline.isTargetSet){
+      for(const [i,p] of pipeline.pipelines.entries())
+        if(p.sampling.confirmedQuiet)this.close('quiet_again',t,pipeline.rules[i].id);
+    }else if(pipeline.sampling.confirmedQuiet)this.close('quiet_again',t);
+  }
 }
 module.exports={SamplingEvidence,validate,COLUMNS,BIN_MS,MAX_BINS,MAX_RESUMES};
 
@@ -1979,6 +2094,7 @@ __factories["src/target-set"]=function(module,exports,require){
 const {Pipeline}=require('./pipeline');
 const {targetRules,matchesTarget}=require('./autonomous/jobs');
 const {endpoint}=require('./core/adapter');
+const {ABSENT}=require('./policy/wait-sampling');
 const snapshots=require('./autonomous/snapshot');
 const scope=(b,r)=>({host:r.host,port:r.port,deviceName:b.deviceName});
 class TargetSet{
@@ -1990,8 +2106,9 @@ class TargetSet{
     this.frames=[];this.decisions=[];this.periodMs=100;
     const self=this;
     this.sampling={resetCadence(){for(const p of self.pipelines)p.sampling?.resetCadence();self.periodMs=100;},
+      seedLastTarget(ms){for(const p of self.pipelines)p.sampling?.seedLastTarget?.(ms);},
       lost(){for(const p of self.pipelines)p.sampling?.lost();},
-      next(f,p,pending){let period=1000;
+      next(f,p,pending){let period=ABSENT;
         for(let i=0;i<self.pipelines.length;i++)period=Math.min(period,self.pipelines[i].sampling.next(
           self.frames[i],self.pipelines[i],pending));
         for(const p of self.pipelines)p.sampling.periodMs=period;
@@ -2005,6 +2122,7 @@ class TargetSet{
   get slowBps(){return this.rules[this.active].slowBps;}
   get own(){return this.pipelines[this.lastActionId].own;}
   enableWaitSampling(){for(const p of this.pipelines)if(!p.sampling)p.enableWaitSampling();}
+  clearAbsence(){for(const p of this.pipelines)p.clearAbsence();}
   ingest(payload,begin,end,engine){
     this.frames=this.pipelines.map((p,i)=>({...p.ingest(payload,begin,end,engine),targetId:this.rules[i].id}));
     this.decisions=this.frames.map((f,i)=>this.pipelines[i].consider(f));
@@ -2093,7 +2211,10 @@ class PatternTargets extends TargetSet{
       const i=this.rules.findIndex((r,i)=>i!==this.lastActionId&&r.id!==this.configuredRules[0].id&&
         !present.has(r.host+':'+r.port));
       if(i<0)throw Error('target_instance_capacity');
-      this.retiredObservedBytes+=this.pipelines[i].detector.s.total;
+      const evicted=this.pipelines[i];
+      if(evicted.sampling?.coarseWait)
+        this.evictedWaitExits=(this.evictedWaitExits||0)+1;
+      this.retiredObservedBytes+=evicted.detector.s.total;
       this.rules.splice(i,1);this.pipelines.splice(i,1);if(this.lastActionId>i)this.lastActionId--;
       this.active=0;this.cursor=0;
     }
@@ -2106,6 +2227,7 @@ class PatternTargets extends TargetSet{
   seed(prior){for(const p of prior){const d=p.detector.p;
     if(this.ruleFor(d.host,d.port))this.addHost(d.host,d.port);}}
   ingest(payload,begin,end,engine){
+    this.evictedWaitExits=0;
     const actual=new Map();
     for(const row of payload.requests){
       if(row.local!==true||row.deviceName!==this.deviceName||row.completed!==false||row.failed!==false)continue;
@@ -2205,7 +2327,9 @@ function validateHandoff(s,b){
   if(s.diagnostics)diagnostics.validate(s.diagnostics);
   if(s.samplingEvidence)samplingEvidence.validate(s.samplingEvidence,s.samples);
   if(s.samplingCounts){const c=s.samplingCounts;
-    if(s.samplingWaitPeriodMs!==WAIT||Object.keys(c).sort().join()!=='absent,baselineSamples,fast,waiting'||
+    if(s.samplingWaitPeriodMs!==WAIT||
+      ('samplingAbsentPeriodMs' in s&&![1000,ABSENT].includes(s.samplingAbsentPeriodMs))||
+      Object.keys(c).sort().join()!=='absent,baselineSamples,fast,waiting'||
       !Object.values(c).every(integer)||Object.values(c).reduce((n,x)=>n+x,0)!==s.samples)
       throw Error('invalid_sampling_counts');}
   if(s.samplingEvidence){const e=s.samplingEvidence,c=s.samplingCounts;
@@ -2323,7 +2447,8 @@ function start(o){
     if(i<0)throw Error('inherited_target_missing');
     next.lastActionId=i;next.globalActionAt=last.own.actionAt;next.globalLastClock=last.own.lastClock;pipeline=next;
   }
-  if(cont){if(pipeline.isTargetSet)pipeline.enableWaitSampling();if(!pipeline.sampling)pipeline.enableWaitSampling();pipeline.sampling.resetCadence();}
+  if(cont){if(pipeline.isTargetSet)pipeline.enableWaitSampling();if(!pipeline.sampling)pipeline.enableWaitSampling();pipeline.sampling.resetCadence();
+    if(same&&finite(parent.state.lastTargetObservedMs))pipeline.sampling.seedLastTarget?.(parent.state.lastTargetObservedMs);}
   const actualBuild=o.surgeBuild??null,previousBuild=parent.state?.surgeBuild?.current??b.expectedBuild;
   if(actualBuild!==null&&(!/^[1-9][0-9]{0,9}$/.test(actualBuild)||
     !/^[1-9][0-9]{0,9}$/.test(previousBuild)||Number(actualBuild)<Number(previousBuild))){
@@ -2383,6 +2508,7 @@ function start(o){
       toGeneration:state.generation,skipped:state.generation-parent.value.generation-1});
   if(cont&&!state.samplingCounts){state.samplingCounts={baselineSamples:state.samples,fast:0,waiting:0,absent:0};
     state.samplingWaitPeriodMs=WAIT;}
+  if(cont)state.samplingAbsentPeriodMs=ABSENT;
   const samplingLog=cont?new samplingEvidence.SamplingEvidence(state):null;
   if(actualBuild!==null){
     if(!state.surgeBuild)state.surgeBuild={baseline:b.expectedBuild,current:previousBuild,changes:0,history:[]};
@@ -2407,12 +2533,14 @@ function start(o){
     return cachedStop!==null;
   }
   function persist(){
+    const pStart=o.now();
     if(store.read(ownership.HEAD)!==owned)throw Error('ownership_changed');
     if(cont)continuous.pruneActions(state);
     state.pipeline=snapshots.capture(pipeline);state.updatedMs=now();
     if(state.longEvidence){
       for(const a of state.actions)if(!a.__sealedExcerpt&&!a.detailRef)evidence.boundAction(a);
     }
+    if(cont)evidence.notePersistStart(state,state.updatedMs);
     const raw=encode(state),savedBytes=byteLength(raw);if(savedBytes>MAX_STATE)throw Error('evidence_capacity');
     // Do not stringify the hydrated history a second time in the dispatch path.
     // This explicit field measures the stored root only; legacy maxSavedBytes
@@ -2421,6 +2549,7 @@ function start(o){
     const k=ownership.key(state.generation,'state');
     if(store.write(k,raw)!==true||store.read(k)!==raw)throw Error('state_write_failed');
     lastPersistedMs=state.updatedMs;
+    if(cont)evidence.notePersistDuration(state,state.updatedMs,o.now()-pStart);
   }
   function finish(reason,handoff=false){
     if(ended)return;ended=true;token++;pending=null;pendingByTarget.clear();
@@ -2584,6 +2713,7 @@ function start(o){
   function readFailure(reason){
     if(reservedPending)cancelReservation('refresh_read_failed');
     pipeline.sampling?.lost();
+    if(cont)pipeline.clearAbsence?.();
     samplingLog?.close('read_failure',now());
     pending=null;pendingByTarget.clear();state.readFailures=(state.readFailures||0)+1;state.readErrors=(state.readErrors||0)+1;
     state.lastFault=reason;event('read_failed',{reason,consecutive:state.readFailures});
@@ -2637,7 +2767,9 @@ function start(o){
           const a=state.actions.at(-1);
           if(a&&(!x.targetId||a.targetId===x.targetId)&&a.startedMs!==null&&a.followupEndMs===null)a.followupEndMs=end;
         }
-        state.recent=[];recentByTarget.clear();samplingLog?.close('identity_changed',end);
+        state.recent=[];recentByTarget.clear();
+        if(pipeline.isTargetSet)for(const x of identityFrames)samplingLog?.close('identity_changed',end,x.targetId??'default');
+        else samplingLog?.close('identity_changed',end);
         // A reservation may be waiting on its final freshness read. We know
         // this owner has not dispatched it; cancel without refund or replay.
         if(reservedPending){cancelReservation('identity_changed_before_dispatch',false);persist();}
@@ -2657,14 +2789,18 @@ function start(o){
       if(f.point.candidate)state.candidates++;
       if(state.originMs===null&&f.point.reliable_read&&f.point.recently_productive){state.originMs=end;event('download_origin');}
       state.phase=phase(end);state.lastTargetCount=f.allTargetCount??f.targets.length;state.lastTrafficState=f.point.state;
+      if(cont){
+        if(state.lastTargetCount>0)state.lastTargetObservedMs=Math.round(f.time_s*1000);
+        else if(finite(state.lastTargetObservedMs)&&f.time_s*1000-state.lastTargetObservedMs>=5000)state.lastTargetObservedMs=null;
+      }
       if(pipeline.isTargetSet)state.targetStatus=pipeline.frames.map((x,i)=>({id:x.targetId,
         host:pipeline.rules[i].host,configuredId:pipeline.isPatternTargets?pipeline.ruleFor(pipeline.rules[i].host,pipeline.rules[i].port).id:pipeline.rules[i].id,observedMs:x.received_ms,connections:x.targets.length,state:x.point.state,
         rateBps:x.point.phase_rate_Bps,slowBps:pipeline.rules[i].slowBps,observedBytes:pipeline.pipelines[i].detector.s.total}));
       record(f);
       const d=b.mode==='diagnostic'?diagnostic(f):pipeline.consider(f);
       state.gateReasons[d.reason]=(state.gateReasons[d.reason]||0)+1;if(d.row)state.eligible++;
-      samplingLog?.observe(f,d);
-      if(state.longEvidence)evidence.observe(state,f,d,compact(f),pipeline);
+      samplingLog?.observe(f,d,pipeline);
+      if(state.longEvidence)evidence.observe(state,f,d,compact(f),pipeline,{activeReqs:payload.requests.length});
       if(reservedPending){
         const first=reservedPending.first;
         const idx=(pipeline.isTargetSet&&first.targetId)?pipeline.rules.findIndex(r=>r.id===first.targetId):-1;
@@ -2714,7 +2850,7 @@ function start(o){
       // Continuous-only adaptive cadence. Revalidation and all recovery
       // stay fast; legacy finite profiles retain their original cadence.
       const period=pipeline.sampling?pipeline.sampling.next(f,pipeline,anyPending):f.targets.length?100:1000;
-      samplingLog?.planned(period,end);
+      samplingLog?.planned(pipeline,end);
       if(end>=nextCheckpoint){persist();nextCheckpoint=end+schedule.checkpointMs;}
       later(tick,Math.min(Math.max(1,t+period-now()),Math.max(1,sessionDeadline-now())));
     }));}catch(_){if(!replied&&generation===token){replied=true;token++;readFailure('read_exception');}}
