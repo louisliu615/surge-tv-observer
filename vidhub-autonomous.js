@@ -1,4 +1,4 @@
-// Version 50216edd90567a416491764b35467488f53e8bc0cc96602743a8251db812c4f9; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version 7702d4c2fdddfccad9db17a2fc81d81ab377554be248535ab802668ff58850df; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="50216edd90567a416491764b35467488f53e8bc0cc96602743a8251db812c4f9";
+const __codeId="7702d4c2fdddfccad9db17a2fc81d81ab377554be248535ab802668ff58850df";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -668,9 +668,10 @@ __factories["src/policy/recovery-review-policy"]=function(module,exports,require
 'use strict';
 // Candidate policy only, enabled by the explicit long-v1 task profile.
 // A stagnant successor is a separate decision; ordinary WAIT stays protected.
+const {retainPlaybackPairs,observePlayback,playbackHold,FAST_HISTORY_SECONDS,RECENT_FAST_SECONDS}=require('./playback-policy');
 const DEFAULTS=Object.freeze({observation_s:5,stall_s:3,tracking_s:30,max_rescues:1,
-  progress_s:1,progress_bytes:65536,near_zero_Bps:40960,dip_s:1.5,fast_memory_s:10,
-  successor_min_ramp_s:2.5,sibling_fast_memory_s:5,sibling_degraded_memory_s:.5,fast_history_s:20});
+  progress_s:1,progress_bytes:65536,near_zero_Bps:40960,dip_s:1.5,fast_memory_s:RECENT_FAST_SECONDS,
+  successor_min_ramp_s:2.5,sibling_fast_memory_s:5,sibling_degraded_memory_s:.5,fast_history_s:FAST_HISTORY_SECONDS});
 const fp=r=>`${r.id}/${r.started}/${r.engine}`;
 const fresh=()=>({actionAt:null,old:null,known:[],successor:null,previous:null,quietAt:null,
   progressSeconds:0,progressBytes:0,started:false,resumed:false,disarmed:null,rescues:0,fast:null,
@@ -680,6 +681,7 @@ class RecoveryReview {
   afterAction(action,t){
     const rescue=action.decision?.reason==='stalled_own_successor';
     const used=this.s.resumed?0:this.s.rescues;
+    const priorRoles=this.s.roles;
     const old=fp(action.connection),prevSf=this.s.siblingFast,prevFh=this.s.fastHistory;
     this.s={...fresh(),actionAt:t,old,known:action.pre_action_targets.map(fp),
       rescues:rescue?used+1:used,hadTarget:true};
@@ -691,6 +693,7 @@ class RecoveryReview {
         return Object.keys(out).length?out:null;
       };
       const sf=keep(prevSf,DEFAULTS.sibling_fast_memory_s),fh=keep(prevFh,DEFAULTS.fast_history_s);
+      retainPlaybackPairs(this.s,priorRoles,id=>id!==old);
       if(sf)this.s.siblingFast=sf;
       if(fh)this.s.fastHistory=fh;
     }
@@ -755,6 +758,7 @@ class RecoveryReview {
       }
       if(Object.keys(sf).length)s.siblingFast=sf;else delete s.siblingFast;
       if(Object.keys(fh).length)s.fastHistory=fh;else delete s.fastHistory;
+      observePlayback(f,connRates,s,this.slowBps);
     }
     if(s.actionAt===null||s.resumed||s.disarmed)return;
     if(t-s.actionAt>DEFAULTS.tracking_s){s.disarmed='recovery_tracking_expired';return;}
@@ -811,10 +815,118 @@ class RecoveryReview {
     if(d.row&&fast&&fast.id===fp(d.row)&&f.time_s-fast.at<=DEFAULTS.fast_memory_s&&
       p.low_since_s!==null&&p.elapsed_s-p.low_since_s<DEFAULTS.dip_s)
       return {row:null,reason:'recent_fast_dip_confirmation'};
-    return d;
+    return (this.continuous&&d.row&&playbackHold(f,d.row,this.s,this.slowBps))||d;
   }
 }
 module.exports={RecoveryReview,DEFAULTS};
+
+};
+__factories["src/policy/playback-policy"]=function(module,exports,require){
+'use strict';
+
+const fingerprint=row=>`${row.id}/${row.started}/${row.engine}`;
+const LEAD_SECONDS=2, MATURE_DIP_SECONDS=3, DEEP_SECONDS=1;
+const FAST_HISTORY_SECONDS=20, RECENT_FAST_SECONDS=10;
+
+function streak(previous,id,t){
+  return previous?.id===id?previous:{id,since:t};
+}
+
+function prunePairs(sides,keep){
+  for(const [id,peers] of Object.entries(sides)){
+    for(const peer of Object.keys(peers))if(!keep(peer))delete peers[peer];
+    if(!keep(id)||!Object.keys(peers).length)delete sides[id];
+  }
+}
+
+// Restart rate confirmation while retaining only pairs whose two identities survive.
+function retainPlaybackPairs(state,roles,keep){
+  delete state.roles;
+  if(!roles)return;
+  prunePairs(roles.sides,keep);
+  if(Object.keys(roles.sides).length)state.roles={sides:roles.sides,lead:null};
+}
+
+// Only fingerprints observed together can form a pair. Keep that relationship
+// through quiet windows. A different connection with the same numeric ID starts fresh.
+function observeDominance(f,rates,state,slowBps){
+  const {point:p,targets,time_s:t}=f;
+  if(targets.length<2){delete state.roles;return;}
+  const roles=state.roles??{sides:{},lead:null};
+  state.roles=roles;
+  const present=new Map(targets.map(r=>[fingerprint(r),r]));
+  prunePairs(roles.sides,id=>present.has(id));
+  const leader=p.reliable_read&&p.state==='DOWNLOAD'&&f.unique_main&&rates&&targets.find(r=>r.id===p.main_id);
+  if(!leader){roles.lead=null;return;}
+  const id=fingerprint(leader),rate=rates.get(leader.id)??0;
+  // Require at least 75% of the endpoint's bytes throughout the confirmation.
+  if(rate<=0||rate<p.phase_rate_Bps*.75){roles.lead=null;return;}
+  const peers=roles.sides[id];
+  // A still-slow takeover can also prove itself by overtaking the former
+  // main's cumulative bytes while sustaining the required share.
+  const stillSecondary=peers&&Object.entries(peers).some(([peer,evidence])=>
+    leader.inBytes<present.get(peer).inBytes&&rate<Math.max(slowBps/2,2*evidence.rate));
+  if(stillSecondary){
+    roles.lead=null;
+  }else{
+    roles.lead=streak(roles.lead,id,t);
+    if(peers&&t-roles.lead.since>=LEAD_SECONDS)delete roles.sides[id];
+  }
+  if(rate<slowBps*2||leader.inBytes<slowBps*5||p.main_delta_bytes<=0)return;
+  for(const row of targets){
+    if(row.id===leader.id||leader.inBytes<row.inBytes*8)continue;
+    const key=fingerprint(row),own=rates.get(row.id)??0;
+    if(own<=0||own>slowBps/2||rate<8*own||state.fastHistory?.[key]>=t-FAST_HISTORY_SECONDS)continue;
+    const paired=roles.sides[key]??(roles.sides[key]={});
+    // Retain the largest co-observed side rate for this pair. A quiet tick
+    // during the next burst cannot make its usual throughput look like a takeover.
+    paired[id]={peerId:leader.id,at:t,rate:Math.max(paired[id]?.rate??0,own)};
+  }
+}
+
+function observePlayback(f,rates,state,slowBps){
+  if(f.playbackPolicy==='dominant-download')observeDominance(f,rates,state,slowBps);
+  else delete state.roles;
+  const p=f.point,t=f.time_s;
+  const row=f.playbackPolicy==='mature-download'&&f.targets.length===1?f.targets[0]:null;
+  const id=row&&fingerprint(row);
+  const lowAge=p.low_since_s==null?null:p.elapsed_s-p.low_since_s;
+  if(row&&p.reliable_read&&lowAge!==null&&lowAge>=0&&lowAge<MATURE_DIP_SECONDS){
+    const since=t-lowAge,fast=state.fast,age=t-row.started;
+    const same=state.matureDip?.id===id&&Math.abs(state.matureDip.since-since)<1e-6;
+    if(!same){
+      delete state.matureDip;
+      if(p.state==='DOWNLOAD'&&age>=20&&row.inBytes/age>=slowBps&&fast?.id===id&&
+        t>=fast.at&&t-fast.at<=RECENT_FAST_SECONDS)state.matureDip={id,since};
+    }
+  }else delete state.matureDip;
+  if(row&&p.reliable_read&&p.state==='DOWNLOAD'&&
+    Number.isFinite(p.phase_rate_Bps)&&Number.isFinite(p.short_rate_Bps)&&
+    p.phase_rate_Bps<slowBps/2&&p.short_rate_Bps<slowBps/2){
+    state.deep=streak(state.deep,id,t);
+  }else delete state.deep;
+}
+
+function playbackHold(f,row,s,slowBps){
+  const t=f.time_s,id=fingerprint(row);
+  if(f.playbackPolicy==='dominant-download'&&f.targets.length>1){
+    const peers=s.roles?.sides[id],lead=s.roles?.lead;
+    if(peers){
+      const latest=Object.values(peers).reduce((a,b)=>a.at>=b.at?a:b);
+      return {row:null,reason:'observed_secondary_download',
+        observation:{peerId:latest.peerId,anchorS:latest.at,sideRateBps:latest.rate,peerCount:Object.keys(peers).length}};
+    }
+    if(lead?.id!==id||t-lead.since<LEAD_SECONDS)
+      return {row:null,reason:'awaiting_dominant_download'};
+    return null;
+  }
+  if(f.playbackPolicy!=='mature-download'||f.targets.length!==1)return null;
+  if(s.matureDip?.id!==id||s.deep?.id===id&&t-s.deep.since>=DEEP_SECONDS)return null;
+  const anchorS=s.matureDip.since;
+  if(t-anchorS>=MATURE_DIP_SECONDS)return null;
+  return {row:null,reason:'mature_download_dip',observation:{anchorS,untilS:anchorS+MATURE_DIP_SECONDS}};
+}
+module.exports={retainPlaybackPairs,observePlayback,playbackHold,MATURE_DIP_SECONDS,DEEP_SECONDS,FAST_HISTORY_SECONDS,RECENT_FAST_SECONDS};
 
 };
 __factories["src/policy/decision-evidence"]=function(module,exports,require){
@@ -833,6 +945,9 @@ function explain(pipeline,f,d,first=null){
  const replacement=pipeline.replacement;
  return {version:1,...(f.targetId?{targetId:f.targetId,slowBps:pipeline.slowBps}:{}),stage:first?'action_revalidation':'gate_evaluation',frameTimeS:f.time_s,receivedMs:f.received_ms,
   finalReason:d.reason,path:d.reason==='stalled_own_successor'?'own_stalled_successor':'productive_download',
+  ...(f.playbackPolicy==='dominant-download'&&main&&s?.roles?.lead?.id===fp(main)?
+    {dominantDownload:{id:main.id,sinceS:s.roles.lead.since,observedSeconds:f.time_s-s.roles.lead.since}}:{}),
+  ...(d.observation?{observation:{...d.observation}}:{}),
   ...(f.sampling?{sampling:{...f.sampling}}:{}),
   read:{durationMs:f.read_ms,reliable:p.reliable_read,uniqueMain:f.unique_main},
   core:{reason:p.decision_reason,elapsedS:p.elapsed_s,lowAgeS:lowAge,recoveryUsed:p.recovery_used,
@@ -1015,6 +1130,7 @@ const {create}=require('./core/adapter');
 const {RetryRearm}=require('./policy/retry-rearm-policy');
 const {DownloadStartup}=require('./policy/download-startup-policy');
 const {RecoveryReview}=require('./policy/recovery-review-policy');
+const {retainPlaybackPairs}=require('./policy/playback-policy');
 const {WaitSampling,ABSENT}=require('./policy/wait-sampling');
 const finite=x=>typeof x==='number'&&Number.isFinite(x);
 const integer=x=>Number.isSafeInteger(x)&&x>=0;
@@ -1116,7 +1232,7 @@ class Pipeline{
     this.own=new RetryRearm({observation_s:5});this.startup=new DownloadStartup(POLICY);
     this.replacement=null;this.seen=new Map();this.lastTime=null;
   }
-  ingest(payload,beginMs,endMs,expectedEngine){
+  ingest(payload,beginMs,endMs,expectedEngine,playbackPolicy){
     if(!finite(beginMs)||!finite(endMs)||endMs<beginMs)throw Error('invalid_read_clock');
     const time_s=(beginMs+endMs)/2000,read_ms=endMs-beginMs;
     if(this.lastTime!==null&&time_s<=this.lastTime)throw Error('non_increasing_clock');
@@ -1133,7 +1249,7 @@ class Pipeline{
     const lostCoarseWait=changes.length>0&&this.sampling?.coarseWait;
     if(changes.length){
       if(!this.continuous)throw Error('reused_connection_identity');
-      this.rebaselineIdentity(endMs);
+      this.rebaselineIdentity(endMs,targets);
     }
     for(const row of targets){
       this.seen.set(row.id,fingerprint(row));
@@ -1144,7 +1260,7 @@ class Pipeline{
     this.lastTime=time_s;
     const point=this.detector.ingest({time_s,read_ms,targets:mapped});
     if(point.needs_baseline)throw Error('invalid_core_sample');
-    const frame={time_s,read_ms,received_ms:endMs,point,targets,unique_main:uniqueMain(this.detector,point),
+    const frame={time_s,read_ms,received_ms:endMs,point,targets,...(playbackPolicy?{playbackPolicy}:{}),unique_main:uniqueMain(this.detector,point),
       ...(changes.length?{identityRebaseline:{changes}}:{})};
     frame.rearm=this.own.ingest(frame);frame.startup=this.startup.ingest(frame);
     if(this.replacement){
@@ -1162,7 +1278,7 @@ class Pipeline{
     return frame;
   }
   clearAbsence(){this.review?.clearAbsence();}
-  rebaselineIdentity(nowMs){
+  rebaselineIdentity(nowMs,targets){
     // No old rate/startup/replacement evidence may cross a changed identity.
     // Preserve cumulative bytes and own-action clocks, including the 5 s gate.
     const p=new Pipeline('continuous-v1',this.scope,this.slowBps);
@@ -1173,6 +1289,9 @@ class Pipeline{
     p.review.s={...this.review.s,disarmed:'successor_lost_or_ambiguous',successor:null,previous:null,
       quietAt:null,fast:null,hadTarget:pending,emptyAt:null,emptyLast:null,entryAt:null};
     delete p.review.s.postActionSeen;delete p.review.s.siblingFast;delete p.review.s.fastHistory;
+    delete p.review.s.deep;delete p.review.s.matureDip;
+    const live=new Set(targets.map(fingerprint));
+    retainPlaybackPairs(p.review.s,this.review.s.roles,id=>live.has(id));
     // Baseline replacement may happen in active download, without a preceding
     // WAIT episode. Explicitly arm the natural window from this observation;
     // the ordinary wait-resume policy alone cannot cover that case.
@@ -1465,7 +1584,7 @@ function restore(x){
   if('sampling' in x)p.enableWaitSampling(x.sampling);
   if(p.review){
     const r=x.review;
-    const optKeys=['successorFirstSeen','postActionSeen','siblingFast','fastHistory'].filter(k=>k in r);
+    const optKeys=['successorFirstSeen','postActionSeen','siblingFast','fastHistory','roles','deep','matureDip'].filter(k=>k in r);
     exact(r,[...Object.keys(p.review.s),...optKeys]);
     if(!times(r,['actionAt','quietAt','emptyAt','emptyLast','entryAt'])||
       ('successorFirstSeen' in r&&!(r.successorFirstSeen===null||finite(r.successorFirstSeen)))||
@@ -1484,6 +1603,34 @@ function restore(x){
     if(r.previous){exact(r.previous,['t','bytes','readMs']);if(!finite(r.previous.t)||!integer(r.previous.bytes)||
       !finite(r.previous.readMs)||r.previous.readMs<0)throw Error('snapshot_review');}
     if(r.fast){exact(r.fast,['id','at']);if(typeof r.fast.id!=='string'||!finite(r.fast.at))throw Error('snapshot_review');}
+    if('roles' in r||'deep' in r||'matureDip' in r){
+      if(!p.continuous||!finite(x.lastTime)||!Array.isArray(x.seen))throw Error('snapshot_playback');
+      const seen=new Map(x.seen.map(([id,key])=>[key,id]));
+      const at=t=>finite(t)&&t<=x.lastTime;
+      const validStreak=v=>{
+        exact(v,['id','since']);
+        if(!seen.has(v.id)||!at(v.since))throw Error('snapshot_playback');
+      };
+      if('deep' in r)validStreak(r.deep);
+      if('matureDip' in r)validStreak(r.matureDip);
+      if('roles' in r){
+        exact(r.roles,['sides','lead']);
+        if(r.roles.lead!==null)validStreak(r.roles.lead);
+        const sides=r.roles.sides;
+        if(!sides||typeof sides!=='object'||Array.isArray(sides)||Object.keys(sides).length>8)throw Error('snapshot_playback');
+        const identities=new Set(Object.keys(sides));
+        for(const [key,peers] of Object.entries(sides)){
+          if(!seen.has(key)||!peers||typeof peers!=='object'||Array.isArray(peers)||
+            !Object.keys(peers).length||Object.keys(peers).length>7)throw Error('snapshot_playback');
+          for(const [peer,evidence] of Object.entries(peers)){
+            exact(evidence,['peerId','at','rate']);identities.add(peer);
+            if(key===peer||!integer(evidence.peerId)||seen.get(peer)!==evidence.peerId||
+              !at(evidence.at)||!finite(evidence.rate)||evidence.rate<=0||evidence.rate>p.slowBps/2)throw Error('snapshot_playback');
+          }
+        }
+        if(identities.size>8)throw Error('snapshot_playback');
+      }
+    }
     p.review.s=copy(r);
   }
   exact(x.own,['actionAt','lastClock']);if(!times(x.own,['actionAt','lastClock'])||
@@ -1592,8 +1739,9 @@ function observe(s,f,d,compact,pipeline,meta=null){
   // Bounded excerpts include protected candidates, not just dispatched actions.
   const coreRecovery=['start_one_recovery_observation','bounded_recovery_observation'].includes(f.point.decision_reason);
   const interesting=coreRecovery||f.point.candidate||d.row||['start_executor_recovery_observation',
-    'bounded_executor_recovery_observation','recent_fast_dip_confirmation','recovery_rescue_budget_exhausted'].includes(d.reason);
-  const key=interesting?`${d.reason}/${coreRecovery?f.point.decision_reason:''}/${f.point.main_id}/${f.point.low_since_s}`:null;
+    'bounded_executor_recovery_observation','recent_fast_dip_confirmation','recovery_rescue_budget_exhausted',
+    'observed_secondary_download','awaiting_dominant_download','mature_download_dip'].includes(d.reason);
+  const key=interesting?`${f.targetId??''}/${d.observation?.peerId??''}/${d.reason}/${coreRecovery?f.point.decision_reason:''}/${f.point.main_id}/${f.point.low_since_s}`:null;
   if(key&&key!==e.lastDecisionKey){
     e.decisions.push({atMs:t,...(f.targetId?{targetId:f.targetId}:{}),reason:d.reason,eligible:!!d.row,point:compact,
       explanation:explain(pipeline,f,d),
@@ -2124,7 +2272,11 @@ class TargetSet{
   enableWaitSampling(){for(const p of this.pipelines)if(!p.sampling)p.enableWaitSampling();}
   clearAbsence(){for(const p of this.pipelines)p.clearAbsence();}
   ingest(payload,begin,end,engine){
-    this.frames=this.pipelines.map((p,i)=>({...p.ingest(payload,begin,end,engine),targetId:this.rules[i].id}));
+    this.frames=this.pipelines.map((p,i)=>{
+      const rule=this.rules[i];
+      const configured=this.isPatternTargets?this.ruleFor(rule.host,rule.port):rule;
+      return {...p.ingest(payload,begin,end,engine,configured.playbackPolicy),targetId:rule.id,configuredId:configured.id};
+    });
     this.decisions=this.frames.map((f,i)=>this.pipelines[i].consider(f));
     let chosen=-1;
     for(let n=0;n<this.rules.length;n++){const i=(this.cursor+n)%this.rules.length;
@@ -2222,7 +2374,7 @@ class PatternTargets extends TargetSet{
     }
     const id=rule.hostPattern?instanceId(rule,host):rule.id;
     if(this.rules.some(r=>r.id===id))throw Error('target_instance_id_collision');
-    const exact={id,host,port,slowBps:rule.slowBps};
+    const exact={id,host,port,slowBps:rule.slowBps,...(rule.playbackPolicy?{playbackPolicy:rule.playbackPolicy}:{})};
     const p=new Pipeline(this.profile,scope(this,exact),rule.slowBps);p.explicitScope=true;
     if(this.pipelines.every(p=>p.sampling))p.enableWaitSampling();
     this.rules.push(exact);this.pipelines.push(p);
@@ -2253,7 +2405,7 @@ class PatternTargets extends TargetSet{
     if(!rules.some(r=>r.hostPattern))throw Error('invalid_pattern_snapshot');
     const p=TargetSet.restore(base);
     for(const r of p.rules){const configured=rules.find(c=>matchesTarget(c,r.host,r.port));
-      if(!configured||r.slowBps!==configured.slowBps||
+      if(!configured||r.slowBps!==configured.slowBps||r.playbackPolicy!==configured.playbackPolicy||
         r.id!==(configured.hostPattern?instanceId(configured,r.host):configured.id))throw Error('pattern_snapshot_scope_changed');}
     if(p.rules[0].id!==rules[0].id||p.rules[0].host!==rules[0].host)
       throw Error('pattern_snapshot_missing_exact_target');
@@ -2438,6 +2590,10 @@ function start(o){
     for(let i=0;i<next.rules.length;i++){
       const rule=next.rules[i],p=prior.find(p=>p.detector.p.host===rule.host&&p.detector.p.port===rule.port);
       if(!p)continue;
+      const oldRule=old.rules?.find(r=>r.host===rule.host&&r.port===rule.port);
+      if(p.review&&(p.slowBps!==rule.slowBps||oldRule?.playbackPolicy!==rule.playbackPolicy)){
+        delete p.review.s.roles;delete p.review.s.deep;delete p.review.s.matureDip;
+      }
       if(p.slowBps!==rule.slowBps){
         p.slowBps=rule.slowBps;p.detector.p.slow_Bps=rule.slowBps;
         p.detector.discardEvidence();p.detector.protect();p.gate.slowBps=rule.slowBps;p.gate.reset();
@@ -2465,6 +2621,7 @@ function start(o){
     p.review.s={...old.review.s,disarmed:'successor_lost_or_ambiguous',successor:null,previous:null,
       quietAt:null,fast:null,hadTarget:ownPending,emptyAt:null,emptyLast:null,entryAt:null};
     delete p.review.s.postActionSeen;delete p.review.s.siblingFast;delete p.review.s.fastHistory;
+    delete p.review.s.roles;delete p.review.s.deep;delete p.review.s.matureDip;
     if(ownPending)p.startup.afterAction(old.own.actionAt);
     return p;
   }
@@ -2797,7 +2954,7 @@ function start(o){
         else if(finite(state.lastTargetObservedMs)&&f.time_s*1000-state.lastTargetObservedMs>=5000)state.lastTargetObservedMs=null;
       }
       if(pipeline.isTargetSet)state.targetStatus=pipeline.frames.map((x,i)=>({id:x.targetId,
-        host:pipeline.rules[i].host,configuredId:pipeline.isPatternTargets?pipeline.ruleFor(pipeline.rules[i].host,pipeline.rules[i].port).id:pipeline.rules[i].id,observedMs:x.received_ms,connections:x.targets.length,state:x.point.state,
+        host:pipeline.rules[i].host,configuredId:x.configuredId,observedMs:x.received_ms,connections:x.targets.length,state:x.point.state,
         rateBps:x.point.phase_rate_Bps,slowBps:pipeline.rules[i].slowBps,observedBytes:pipeline.pipelines[i].detector.s.total}));
       record(f);
       const d=b.mode==='diagnostic'?diagnostic(f):pipeline.consider(f);
@@ -2903,7 +3060,9 @@ function targetRules(b){
   const ids=new Set();
   for(const r of rules){
     const pattern=r&&'hostPattern' in r;
-    if(!exact(r,'id,'+(pattern?'hostPattern':'host')+',port,slowBps')||typeof r.id!=='string'||!/^[a-z][a-z0-9-]{0,31}$/.test(r.id)||
+    const playback=r&&'playbackPolicy' in r;
+    if(!exact(r,'id,'+(pattern?'hostPattern':'host')+',port,slowBps'+(playback?',playbackPolicy':''))||
+      (playback&&!['dominant-download','mature-download'].includes(r.playbackPolicy))||typeof r.id!=='string'||!/^[a-z][a-z0-9-]{0,31}$/.test(r.id)||
       (pattern?!patternParts(r.hostPattern):!validHost(r.host))||
       !integer(r.port)||r.port<1||r.port>65535||!integer(r.slowBps)||r.slowBps<=40960||r.slowBps>1e9||
       ids.has(r.id))throw Error('invalid_target_rules');

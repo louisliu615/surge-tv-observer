@@ -8,8 +8,10 @@ Additional configured hosts are tracked when first seen. An inactive host can be
 
 Recovery excerpts identify their target and track simultaneous resumes independently. A quiet interval ends an excerpt for that target. Returning to a slower polling cadence during a healthy download keeps the excerpt open. Read latency and timed checkpoint writes are available in the worker logs.
 
+Installations can opt into two playback policies per endpoint. With `dominant-download`, the worker tracks connections that carried most of the download alongside smaller flows. During a pause it keeps an identified secondary connected and checks for sustained evidence of a takeover before considering a retry. With `mature-download`, a previously healthy, long-running stream receives up to three seconds to recover from a slowdown. A sustained deep slowdown can qualify earlier. The existing startup, retry spacing, identity and growth checks still apply.
+
 Use the commit-pinned script URL and verify the downloaded bundle with `shasum -a 256 -c SHA256SUMS`. The worker requires an authorized job for the installation.
 
-Code ID `50216edd90567a416491764b35467488f53e8bc0cc96602743a8251db812c4f9`
+Code ID `7702d4c2fdddfccad9db17a2fc81d81ab377554be248535ab802668ff58850df`
 
-Bundle SHA-256 `1d8aa65340bbadecc2e55e876f576c447300f28038d154584de413306e33933b`
+Bundle SHA-256 `22b759c6e4ccbcb00cbd66dcf973191b0c456a98ee6e6503ff21303741ac4179`
