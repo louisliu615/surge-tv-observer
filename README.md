@@ -8,10 +8,10 @@ Additional configured hosts are tracked when first seen. An inactive host can be
 
 Recovery excerpts identify their target and track simultaneous resumes independently. A quiet interval ends an excerpt for that target. Returning to a slower polling cadence during a healthy download keeps the excerpt open. Read latency and timed checkpoint writes are available in the worker logs.
 
-Installations can opt into two playback policies per endpoint. With `dominant-download`, the worker tracks established large downloads alongside smaller flows. During a pause it keeps identified secondaries connected, gives newly opened small flows a bounded takeover confirmation beside an established quiet main, and gives a brief confirmation window after a recent startup short-window ramp followed by a settling dip. With `mature-download`, a previously healthy, long-running stream receives up to three seconds to recover from a slowdown. A sustained deep slowdown can qualify earlier. The existing startup, retry spacing, identity and growth checks still apply.
+Installations can opt into two playback policies per endpoint. With `dominant-download`, the worker tracks established large downloads alongside smaller flows. During a pause it keeps identified secondaries connected, gives newly opened small flows a bounded takeover confirmation beside an established quiet main, gives a brief confirmation window after a recent startup short-window ramp followed by a settling dip, and allows one bounded post-retry slow-trickle rescue after three consecutive six-second windows of sustained dominant sub-threshold growth. With `mature-download`, a previously healthy, long-running stream receives up to three seconds to recover from a slowdown. A sustained deep slowdown can qualify earlier. The existing startup, retry spacing, identity and growth checks still apply.
 
 Use the commit-pinned script URL and verify the downloaded bundle with `shasum -a 256 -c SHA256SUMS`. The worker requires an authorized job for the installation.
 
-Code ID `44916690a36293a2a33941257b1d463110e5769bb9f464a06a11e48901378883`
+Code ID `5c6a3e92e214de68b3c6d18f133c3b765c6a2f4437f5434becff0a463c3e3556`
 
-Bundle SHA-256 `68ccde8c0e16def55ba73ca020d337a015a26175fcf4b29fb146fcecec79e5ce`
+Bundle SHA-256 `48fe51b870a72a5f9655323aebc051d6fa344d531e7769441129e661c0605c15`

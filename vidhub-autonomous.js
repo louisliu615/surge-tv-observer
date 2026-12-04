@@ -1,4 +1,4 @@
-// Version 44916690a36293a2a33941257b1d463110e5769bb9f464a06a11e48901378883; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version 5c6a3e92e214de68b3c6d18f133c3b765c6a2f4437f5434becff0a463c3e3556; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="44916690a36293a2a33941257b1d463110e5769bb9f464a06a11e48901378883";
+const __codeId="5c6a3e92e214de68b3c6d18f133c3b765c6a2f4437f5434becff0a463c3e3556";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -676,9 +676,76 @@ const fp=r=>`${r.id}/${r.started}/${r.engine}`;
 const fresh=()=>({actionAt:null,old:null,known:[],successor:null,previous:null,quietAt:null,
   progressSeconds:0,progressBytes:0,started:false,resumed:false,disarmed:null,rescues:0,fast:null,
   hadTarget:false,emptyAt:null,emptyLast:null,entryAt:null});
+// Use the replacement observer's preceding frame so handoffs need no second counter map.
+function observeTrickle(f,previous,s,rates,slowBps){
+  const tr=s.trickle;
+  if(!tr||f.playbackPolicy!=='dominant-download')return;
+  const healthy=f.point.reliable_read&&((Number.isFinite(f.point.phase_rate_Bps)&&f.point.phase_rate_Bps>=slowBps)||
+    !!(rates&&[...rates.values()].some(rate=>rate>=slowBps)));
+  if(tr.used){
+    if(healthy)delete s.trickle;
+    return;
+  }
+  function abort(reason){
+    f.trickleAbort=reason;
+    delete s.trickle;
+  }
+  if(healthy)return abort('healthy_download');
+  if(s.establishedMain)return abort('established_main');
+  if(s.siblingFast)return abort('sibling_fast_stream_active');
+  if(!f.rearm.window_complete)return;
+  if(!f.point.reliable_read)return tr.at===null?undefined:abort('read_gap');
+  if(tr.at===null){
+    if(f.time_s-s.actionAt>10)return abort('baseline_expired');
+    tr.at=f.time_s;return;
+  }
+  const dt=previous?f.time_s-previous.time_s:Infinity;
+  if(!(dt>0&&dt<=.5))return abort('read_gap');
+  if(tr.id===null&&tr.cand){
+    const live=new Set(f.targets.map(fp));
+    for(const k of Object.keys(tr.cand))if(!live.has(k))delete tr.cand[k];
+    if(!Object.keys(tr.cand).length)delete tr.cand;
+  }
+  const before=new Map(previous.targets.map(r=>[fp(r),r.inBytes]));
+  let total=0,own=0;
+  for(const row of f.targets){
+    const id=fp(row),old=before.get(id);
+    // Only charge a first sighting's bytes when its birth was inside this interval.
+    const delta=old!==undefined?Math.max(0,row.inBytes-old):row.started>=f.time_s-dt?row.inBytes:0;
+    if(!Number.isSafeInteger(total+delta)||!Number.isSafeInteger(tr.total+total+delta))return abort('counter_overflow');
+    total+=delta;
+    if(tr.id===null){
+      if(delta>0&&!s.known.includes(id)){
+        const c=tr.cand??(tr.cand={});
+        if(id in c||Object.keys(c).length<8)c[id]=(c[id]??0)+delta;
+      }
+    }else if(id===tr.id)own=delta;
+  }
+  if(tr.id!==null&&!f.targets.some(r=>fp(r)===tr.id))return abort('successor_lost');
+  if(tr.id!==null&&s.roles?.sides[tr.id])return abort('observed_secondary_download');
+  tr.bytes+=own;tr.total+=total;
+  const elapsed=f.time_s-tr.at;
+  if(elapsed<6)return;
+  if(tr.id===null){
+    const present=new Set(f.targets.map(fp));
+    let bestId=null,bestBytes=0;
+    for(const [id,bytes] of Object.entries(tr.cand??{}))
+      if(present.has(id)&&!s.roles?.sides[id]&&bytes>bestBytes){bestId=id;bestBytes=bytes;}
+    if(!bestId)return abort('insufficient_bin_growth');
+    tr.id=bestId;tr.bytes=bestBytes;delete tr.cand;
+  }
+  if(tr.bytes>=slowBps*elapsed)return abort('healthy_download');
+  if(tr.bytes<32768)return abort('insufficient_bin_growth');
+  if(tr.bytes<tr.total*.75)return abort('insufficient_bin_share');
+  tr.bins=Math.min(3,tr.bins+1);tr.at=f.time_s;
+  tr.minBytes=Math.min(tr.minBytes??tr.bytes,tr.bytes);
+  tr.minShare=Math.min(tr.minShare??1,tr.bytes/tr.total);
+  tr.bytes=0;tr.total=0;
+}
 class RecoveryReview {
   constructor(slowBps=2000000,continuous=false){this.slowBps=slowBps;this.continuous=continuous;this.s=fresh();}
-  afterAction(action,t){
+  afterAction(action,t,playbackPolicy){
+    const trickleUsed=this.s.trickle?.used||action.decision?.reason==='post_retry_slow_trickle';
     const rescue=action.decision?.reason==='stalled_own_successor';
     const used=this.s.resumed?0:this.s.rescues;
     const priorRoles=this.s.roles,main=this.s.establishedMain;
@@ -686,6 +753,8 @@ class RecoveryReview {
     this.s={...fresh(),actionAt:t,old,known:action.pre_action_targets.map(fp),
       rescues:rescue?used+1:used,hadTarget:true};
     if(this.continuous){
+      if(playbackPolicy==='dominant-download')this.s.trickle=trickleUsed?{used:true}:
+        {id:null,at:null,bins:0,bytes:0,total:0,minBytes:null,minShare:null};
       const keep=(m,ttl)=>{
         if(!m||typeof m!=='object'||Array.isArray(m)||'id' in m)return null;
         const out={};
@@ -701,7 +770,7 @@ class RecoveryReview {
     if(action.pre_action_targets.length!==1)this.s.disarmed='successor_lost_or_ambiguous';
   }
   clearAbsence(){this.s.emptyAt=null;this.s.emptyLast=null;}
-  ingest(f,connRates=null,maxEmptyGap=1.5){
+  ingest(f,connRates=null,maxEmptyGap=1.5,previous=null){
     const s=this.s,p=f.point,t=f.time_s;
     // Absence polling is outside the speed detector's 0.5 s limit.
     // Observe absence explicitly so a later viewing session still gets its
@@ -760,6 +829,7 @@ class RecoveryReview {
       if(Object.keys(sf).length)s.siblingFast=sf;else delete s.siblingFast;
       if(Object.keys(fh).length)s.fastHistory=fh;else delete s.fastHistory;
       observePlayback(f,connRates,s,this.slowBps);
+      observeTrickle(f,previous,s,connRates,this.slowBps);
     }
     if(s.actionAt===null||s.resumed||s.disarmed)return;
     if(t-s.actionAt>DEFAULTS.tracking_s){s.disarmed='recovery_tracking_expired';return;}
@@ -785,6 +855,11 @@ class RecoveryReview {
   }
   consider(f){
     const s=this.s,t=f.time_s;
+    if(f.playbackPolicy==='dominant-download'&&s.trickle?.bins===3&&t-s.trickle.at<=.5&&f.rearm.window_complete){
+      const tr=s.trickle,row=f.targets.find(r=>fp(r)===tr.id);
+      if(row&&(f.point.main_id===null||f.point.main_id===row.id)&&!(tr.total>0&&tr.bytes<tr.total*.75))
+        return {row,reason:'post_retry_slow_trickle',trickleTotal:tr.total};
+    }
     if(s.actionAt===null||s.started||s.resumed||s.disarmed)return null;
     if(t-s.actionAt<DEFAULTS.observation_s||!f.rearm.window_complete)return null;
     if(s.rescues>=DEFAULTS.max_rescues)return {row:null,reason:'recovery_rescue_budget_exhausted'};
@@ -1014,12 +1089,14 @@ function explain(pipeline,f,d,first=null){
  const lowAge=p.low_since_s===null?null:p.elapsed_s-p.low_since_s;
  const recentFast=sameFast&&f.time_s-s.fast.at<=DEFAULTS.fast_memory_s;
  const replacement=pipeline.replacement;
- return {version:1,...(f.targetId?{targetId:f.targetId,slowBps:pipeline.slowBps}:{}),stage:first?'action_revalidation':'gate_evaluation',frameTimeS:f.time_s,receivedMs:f.received_ms,
-  finalReason:d.reason,path:d.reason==='stalled_own_successor'?'own_stalled_successor':'productive_download',
+ return {version:1,...(f.targetId?{targetId:f.targetId,slowBps:pipeline.slowBps}:{}),...(f.playbackPolicy?{playbackPolicy:f.playbackPolicy}:{}),stage:first?'action_revalidation':'gate_evaluation',frameTimeS:f.time_s,receivedMs:f.received_ms,
+  finalReason:d.reason,path:d.reason==='post_retry_slow_trickle'?'post_retry_slow_trickle':d.reason==='stalled_own_successor'?'own_stalled_successor':'productive_download',
   ...(f.playbackPolicy==='dominant-download'&&main&&s?.roles?.lead?.id===fp(main)?
     {dominantDownload:{id:main.id,sinceS:s.roles.lead.since,observedSeconds:f.time_s-s.roles.lead.since}}:{}),
   ...(s?.establishedMain?{establishedMain:{id:Number(s.establishedMain.id.split('/')[0]),
     lastFastAtS:s.establishedMain.lastFastAt,challengedAtS:s.establishedMain.challengedAt}}:{}),
+  ...(s?.trickle?{trickle:{...s.trickle}}:{}),
+  ...(f.trickleAbort?{trickleAbort:f.trickleAbort}:{}),
   ...(d.observation?{observation:{...d.observation}}:{}),
   ...(f.sampling?{sampling:{...f.sampling}}:{}),
   read:{durationMs:f.read_ms,reliable:p.reliable_read,uniqueMain:f.unique_main},
@@ -1037,7 +1114,8 @@ function explain(pipeline,f,d,first=null){
    requiredForProductiveDownload:false}:null,
   revalidation:first?{firstReceivedMs:first.receivedMs,firstReason:first.reason,
    intervalMs:f.received_ms-first.receivedMs,sameIdentity:!!main&&fp(main)===fp(first.row),
-   addedBytes:main?main.inBytes-first.row.inBytes:null}:null};
+   addedBytes:main?main.inBytes-first.row.inBytes:null,
+   ...(first.reason==='post_retry_slow_trickle'&&s?.trickle?{endpointAddedBytes:s.trickle.total-(first.trickleTotal??0)}:{})}:null};
 }
 module.exports={explain};
 
@@ -1334,19 +1412,20 @@ class Pipeline{
         for(const id of this.seen.keys())if(!present.has(id)){this.seen.delete(id);break;}}
       if(this.seen.size>(this.review?1024:256))throw Error('identity_history_capacity');
     }
-    this.lastTime=time_s;
+    this.lastTime=time_s;this.playbackPolicy=playbackPolicy;
     const point=this.detector.ingest({time_s,read_ms,targets:mapped});
     if(point.needs_baseline)throw Error('invalid_core_sample');
     const frame={time_s,read_ms,received_ms:endMs,point,targets,...(playbackPolicy?{playbackPolicy}:{}),unique_main:uniqueMain(this.detector,point),
       ...(changes.length?{identityRebaseline:{changes}}:{})};
     frame.rearm=this.own.ingest(frame);frame.startup=this.startup.ingest(frame);
+    const previous=this.replacement?.previous;
     if(this.replacement){
       this.replacement.observe(frame);
       if(this.review){const present=new Set(targets.map(fingerprint));
         this.replacement.growing=new Set([...this.replacement.growing].filter(k=>present.has(k)));}
     }
     const emptyGapS=this.sampling?(this.sampling.periodMs===ABSENT||this.sampling.fastReads===0?ABSENT/1000+.5:1.5):1.5;
-    if(this.review)this.review.ingest(frame,this.continuous?this.detector.lastConnRates:null,emptyGapS);
+    if(this.review)this.review.ingest(frame,this.continuous?this.detector.lastConnRates:null,emptyGapS,previous);
     if(this.sampling){
       frame.sampling=this.sampling.ingest(frame);
       // Identity rebaseline discarded the old sampler before this frame was measured.
@@ -1368,6 +1447,7 @@ class Pipeline{
     delete p.review.s.postActionSeen;delete p.review.s.siblingFast;delete p.review.s.fastHistory;
     delete p.review.s.deep;delete p.review.s.matureDip;
     delete p.review.s.shortRamp;
+    if(!p.review.s.trickle?.used)delete p.review.s.trickle;
     const live=new Set(targets.map(fingerprint));
     if(!live.has(p.review.s.establishedMain?.id))delete p.review.s.establishedMain;
     retainPlaybackPairs(p.review.s,this.review.s.roles,id=>live.has(id));
@@ -1381,6 +1461,7 @@ class Pipeline{
   }
   consider(frame,allowJitter=false){
     const d=this.considerMeasurement(frame,allowJitter);
+    if(d.reason==='post_retry_slow_trickle')return d;
     return this.sampling?this.sampling.filter(frame,d):d;
   }
   considerMeasurement(frame,allowJitter=false){
@@ -1403,6 +1484,16 @@ class Pipeline{
     const d=this.consider(last,false);
     const dt=(last.received_ms-first.receivedMs)/1000;
     const nowValid=finite(nowMs)&&nowMs-last.received_ms>=0&&nowMs-last.received_ms<=250;
+    if(first.reason==='post_retry_slow_trickle'||d.reason==='post_retry_slow_trickle'){
+      const dtMs=last.received_ms-first.receivedMs,tr=this.review?.s.trickle;
+      if(!d.row||first.reason!==d.reason||fingerprint(first.row)!==fingerprint(d.row)||
+        !(dtMs>0&&dtMs<=500)||!last.point.reliable_read||!nowValid||!tr)return {row:null,reason:'trickle_recheck_failed'};
+      const growth=d.row.inBytes-first.row.inBytes;
+      if(growth===0&&!first.noDefer&&dtMs<400)return {row:null,reason:'revalidate_jitter_wait',defer:true};
+      const intervalTotal=tr.total-(first.trickleTotal??0);
+      return growth>0&&growth*1000<this.slowBps*dtMs&&intervalTotal>=growth&&growth*4>=intervalTotal*3?
+        d:{row:null,reason:'trickle_recheck_failed'};
+    }
     if(!d.row){
       if(this.continuous&&!first.noDefer&&first.reason!=='stalled_own_successor'&&
         dt>0&&dt<=.4&&nowValid&&last.point.state==='DOWNLOAD'&&
@@ -1426,7 +1517,7 @@ class Pipeline{
   }
   afterAction(action,timeMs){
     if(this.sampling)this.sampling.afterAction();
-    if(this.review)this.review.afterAction(action,timeMs/1000);
+    if(this.review)this.review.afterAction(action,timeMs/1000,this.playbackPolicy);
     this.detector.discardEvidence();this.detector.protect();this.gate.reset();
     this.own.afterAction(timeMs/1000);this.startup.afterAction(timeMs/1000);
     this.replacement=new Replacement(action);
@@ -1666,7 +1757,7 @@ function restore(x){
   if('sampling' in x)p.enableWaitSampling(x.sampling);
   if(p.review){
     const r=x.review;
-    const optKeys=['successorFirstSeen','postActionSeen','siblingFast','fastHistory','roles','deep','matureDip','establishedMain','shortRamp'].filter(k=>k in r);
+    const optKeys=['successorFirstSeen','postActionSeen','siblingFast','fastHistory','roles','deep','matureDip','establishedMain','shortRamp','trickle'].filter(k=>k in r);
     exact(r,[...Object.keys(p.review.s),...optKeys]);
     if(!times(r,['actionAt','quietAt','emptyAt','emptyLast','entryAt'])||
       ('successorFirstSeen' in r&&!(r.successorFirstSeen===null||finite(r.successorFirstSeen)))||
@@ -1682,6 +1773,23 @@ function restore(x){
       ![null,'recovery_tracking_expired','successor_lost_or_ambiguous','successor_changed'].includes(r.disarmed)||
       !Array.isArray(r.known)||r.known.length>8||r.known.some(v=>typeof v!=='string')||
       ![r.old,r.successor].every(v=>v===null||typeof v==='string'))throw Error('snapshot_review');
+    if('trickle' in r){
+      const tr=r.trickle;
+      if(!p.continuous||r.actionAt===null)throw Error('snapshot_trickle');
+      if(tr.used===true)exact(tr,['used']);
+      else{
+        exact(tr,['id','at','bins','bytes','total','minBytes','minShare',...('cand' in tr?['cand']:[])]);
+        if(!integer(tr.bins)||tr.bins>3||!integer(tr.bytes)||!integer(tr.total)||tr.bytes>tr.total||
+          !(tr.id===null||x.seen.some(([,key])=>key===tr.id)&&!r.known.includes(tr.id))||
+          !(tr.at===null||finite(tr.at)&&tr.at>=r.actionAt+5-1e-6&&tr.at<=x.lastTime)||
+          ('cand' in tr&&(tr.bins!==0||tr.id!==null||!tr.cand||typeof tr.cand!=='object'||Array.isArray(tr.cand)||
+            Object.keys(tr.cand).length>8||Object.entries(tr.cand).some(([k,v])=>!x.seen.some(([,key])=>key===k)||
+              r.known.includes(k)||!integer(v)||v>tr.total)))||
+          (tr.bins===0?tr.minBytes!==null||tr.minShare!==null:
+            !tr.id||tr.at===null||tr.at<r.actionAt+5+6*tr.bins-1e-6||!integer(tr.minBytes)||tr.minBytes<32768||
+            !finite(tr.minShare)||tr.minShare<.75||tr.minShare>1))throw Error('snapshot_trickle');
+      }
+    }
     if(r.previous){exact(r.previous,['t','bytes','readMs']);if(!finite(r.previous.t)||!integer(r.previous.bytes)||
       !finite(r.previous.readMs)||r.previous.readMs<0)throw Error('snapshot_review');}
     if(r.fast){exact(r.fast,['id','at']);if(typeof r.fast.id!=='string'||!finite(r.fast.at))throw Error('snapshot_review');}
@@ -1831,11 +1939,11 @@ function observe(s,f,d,compact,pipeline,meta=null){
   }
   // Bounded excerpts include protected candidates, not just dispatched actions.
   const coreRecovery=['start_one_recovery_observation','bounded_recovery_observation'].includes(f.point.decision_reason);
-  const interesting=coreRecovery||f.point.candidate||d.row||['start_executor_recovery_observation',
+  const interesting=f.trickleAbort||coreRecovery||f.point.candidate||d.row||['start_executor_recovery_observation',
     'bounded_executor_recovery_observation','recent_fast_dip_confirmation','recovery_rescue_budget_exhausted',
     'recent_short_ramp_confirmation','paused_main_takeover_confirmation',
     'observed_secondary_download','awaiting_dominant_download','mature_download_dip'].includes(d.reason);
-  const key=interesting?`${f.targetId??''}/${d.observation?.peerId??''}/${d.reason}/${coreRecovery?f.point.decision_reason:''}/${f.point.main_id}/${f.point.low_since_s}`:null;
+  const key=interesting?`${f.targetId??''}/${d.observation?.peerId??''}/${d.reason}/${f.trickleAbort??''}/${coreRecovery?f.point.decision_reason:''}/${f.point.main_id}/${f.point.low_since_s}`:null;
   if(key&&key!==e.lastDecisionKey){
     e.decisions.push({atMs:t,...(f.targetId?{targetId:f.targetId}:{}),reason:d.reason,eligible:!!d.row,point:compact,
       explanation:explain(pipeline,f,d),
@@ -2687,6 +2795,8 @@ function start(o){
       const oldRule=old.rules?.find(r=>r.host===rule.host&&r.port===rule.port);
       if(p.review&&(p.slowBps!==rule.slowBps||oldRule?.playbackPolicy!==rule.playbackPolicy)){
         delete p.review.s.roles;delete p.review.s.deep;delete p.review.s.matureDip;
+        delete p.review.s.establishedMain;delete p.review.s.shortRamp;
+        if(!p.review.s.trickle?.used)delete p.review.s.trickle;
       }
       if(p.slowBps!==rule.slowBps){
         p.slowBps=rule.slowBps;p.detector.p.slow_Bps=rule.slowBps;
@@ -2716,6 +2826,8 @@ function start(o){
       quietAt:null,fast:null,hadTarget:ownPending,emptyAt:null,emptyLast:null,entryAt:null};
     delete p.review.s.postActionSeen;delete p.review.s.siblingFast;delete p.review.s.fastHistory;
     delete p.review.s.roles;delete p.review.s.deep;delete p.review.s.matureDip;
+    delete p.review.s.establishedMain;delete p.review.s.shortRamp;
+    if(!p.review.s.trickle?.used)delete p.review.s.trickle;
     if(ownPending)p.startup.afterAction(old.own.actionAt);
     return p;
   }
@@ -3089,7 +3201,7 @@ function start(o){
         if(d.row&&mayAct()){
           const tKey=f.targetId??'default';
           if(!entries.some(([k])=>k===tKey))
-            pendingByTarget.set(tKey,{row:d.row,reason:d.reason,receivedMs:end,...(f.targetId?{targetId:f.targetId}:{})});
+            pendingByTarget.set(tKey,{row:d.row,reason:d.reason,receivedMs:end,...(d.trickleTotal!==undefined?{trickleTotal:d.trickleTotal}:{}),...(f.targetId?{targetId:f.targetId}:{})});
         }
       }else if(d.row&&mayAct()){
         if(pending){
