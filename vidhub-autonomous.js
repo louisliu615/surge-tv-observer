@@ -1,4 +1,4 @@
-// Version 5c6a3e92e214de68b3c6d18f133c3b765c6a2f4437f5434becff0a463c3e3556; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version db6013bef155ec27ce7ccfbc4eb9234822ee0b5d3aac60b085bcaf2e1c4c7ddb; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="5c6a3e92e214de68b3c6d18f133c3b765c6a2f4437f5434becff0a463c3e3556";
+const __codeId="db6013bef155ec27ce7ccfbc4eb9234822ee0b5d3aac60b085bcaf2e1c4c7ddb";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -3286,9 +3286,10 @@ function targetRules(b){
   return rules.map(r=>({...r}));
 }
 function validateService(s){
-  if(!exact(s,'protocol,installationId,host,deviceName,expectedBuild,expectedModel'+(s&&'layout' in s?',layout':'')+(s&&'budgetScope' in s?',budgetScope':'')+(s&&'engineRecovery' in s?',engineRecovery':'')+(s&&'baseLimit' in s?',baseLimit':'')+(s&&'targets' in s?',targets':''))||
+  if(!exact(s,'protocol,installationId,host,deviceName,expectedBuild,expectedModel'+(s&&'layout' in s?',layout':'')+(s&&'budgetScope' in s?',budgetScope':'')+(s&&'engineRecovery' in s?',engineRecovery':'')+(s&&'baseLimit' in s?',baseLimit':'')+(s&&'targets' in s?',targets':'')+(s&&'workerSlot' in s?',workerSlot':''))||
     ('layout' in s&&!['single-worker-v1','diagnostic-pair-v1'].includes(s.layout))||
     ('budgetScope' in s&&(!id(s.budgetScope)||s.layout!=='single-worker-v1'))||
+    ('workerSlot' in s&&(!s.budgetScope||!['A','B'].includes(s.workerSlot)))||
     ('baseLimit' in s&&(!s.budgetScope||![100,200,null].includes(s.baseLimit)))||
     ('engineRecovery' in s&&(!s.budgetScope||!['auto','pause'].includes(s.engineRecovery)))||s.protocol!==2||!id(s.installationId)||
     typeof s.host!=='string'||s.host.length>253||!s.host.includes('.')||
@@ -3377,12 +3378,13 @@ function context(s,o){
   const store={read:k=>o.read(map(k)),write:(k,v)=>o.write(v,map(k))};
   const key=(run,suffix)=>prefix+'-'+run+'-'+suffix;
   const put=(k,v)=>{if(o.write(v,k)!==true||o.read(k)!==v)throw Error('job_write_unconfirmed');};
-  function head(){
-    const h=owner.head(store);
+  const peek=()=>owner.head(store);
+  function head(h=peek()){
     const previous=h.state?JSON.parse(h.state.service):null;
     const priorService=previous?{...previous}:null;
     if(priorService&&previous.installationId!==s.installationId){
       delete priorService.targets;if(s.targets)priorService.targets=copy(s.targets);
+      delete priorService.workerSlot;if(s.workerSlot!==undefined)priorService.workerSlot=s.workerSlot;
     }
     const upgrade=!!(s.budgetScope&&previous?.budgetScope===s.budgetScope&&
       allowance.limitRank(s.baseLimit)>=allowance.limitRank(previous.baseLimit)&&
@@ -3442,7 +3444,7 @@ function context(s,o){
     if(revision!==cachedHeader||cachedGrants===null){const h=head();cachedHeader=h.raw;cachedGrants=h.state?.grants;allowance.grants(cachedGrants);}
     return cachedGrants;
   }
-  return {head,transaction,key,put,readGrants};
+  return {head,peek,transaction,key,put,readGrants};
 }
 function ownerIdentity(x){return typeof x==='string'&&/^[A-Za-z0-9-]{1,80}$/.test(x);}
 function stopKey(run){return owner.PREFIX+'-'+run+'-stop';}
@@ -3577,7 +3579,16 @@ function cancel(s,o,runId){
 }
 function admit(s,o,role){
   if(!['worker','peer'].includes(role))throw Error('invalid_role');
-  const c=context(s,o),current=c.head().state?.current;
+  const c=context(s,o),h=c.peek();
+  if(s.budgetScope&&role==='worker'&&h.state){
+    const previous=JSON.parse(h.state.service);
+    if(previous?.budgetScope===s.budgetScope&&previous.installationId!==s.installationId){
+      validateService(previous);
+      if(previous.installationId!==h.value.runId)throw Error('head_state_mismatch');
+      return {reason:'standby'};
+    }
+  }
+  const current=c.head(h).state?.current;
   if(!current||terminal(current))return {reason:'idle'};
   if(current.task.kind!=='probe'&&role==='peer')return {reason:'idle'};
   const view=status(s,o,null,false),j=view.job,now=o.now();
@@ -3796,7 +3807,8 @@ module.exports={dispatch};
       const s=__require('src/autonomous/jobs').validateService(envelope.service);
       const surgeBuild=__require('src/autonomous/jobs').checkEnvironment(s,
         typeof $environment==='object'?$environment:null);
-      const role=$script.name==='vidhub-job-worker'?'worker':$script.name==='vidhub-job-peer'?'peer':null;
+      const worker=s.workerSlot==='B'?'vidhub-job-worker-b':'vidhub-job-worker';
+      const role=$script.name===worker?'worker':$script.name==='vidhub-job-peer'?'peer':null;
       if(!role||$script.type!=='cron'||typeof $trigger!=='undefined'||typeof $cronexp!=='string'||
         $cronexp!==__require('src/autonomous/schedule').cron)throw Error('configured_timer_required');
       // Core module defaults need the fixed target before the runtime is loaded.

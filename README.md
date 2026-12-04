@@ -10,8 +10,10 @@ Recovery excerpts identify their target and track simultaneous resumes independe
 
 Installations can opt into two playback policies per endpoint. With `dominant-download`, the worker tracks established large downloads alongside smaller flows. During a pause it keeps identified secondaries connected, gives newly opened small flows a bounded takeover confirmation beside an established quiet main, gives a brief confirmation window after a recent startup short-window ramp followed by a settling dip, and allows one bounded post-retry slow-trickle rescue after three consecutive six-second windows of sustained dominant sub-threshold growth. With `mature-download`, a previously healthy, long-running stream receives up to three seconds to recover from a slowdown. A sustained deep slowdown can qualify earlier. The existing startup, retry spacing, identity and growth checks still apply.
 
+Continuous installations can declare an optional `workerSlot` (`A` for `vidhub-job-worker`, `B` for `vidhub-job-worker-b`) sharing the single control HEAD for the `budgetScope`. A standby slot whose `installationId` does not match the active control HEAD exits quietly without writes or API calls.
+
 Use the commit-pinned script URL and verify the downloaded bundle with `shasum -a 256 -c SHA256SUMS`. The worker requires an authorized job for the installation.
 
-Code ID `5c6a3e92e214de68b3c6d18f133c3b765c6a2f4437f5434becff0a463c3e3556`
+Code ID `db6013bef155ec27ce7ccfbc4eb9234822ee0b5d3aac60b085bcaf2e1c4c7ddb`
 
-Bundle SHA-256 `48fe51b870a72a5f9655323aebc051d6fa344d531e7769441129e661c0605c15`
+Bundle SHA-256 `f8fb7bedcc99aea3d66bc65713f0207c6a6a57030e155dede063599b58505650`
