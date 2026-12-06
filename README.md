@@ -8,12 +8,12 @@ Additional configured hosts are tracked when first seen. An inactive host can be
 
 Recovery excerpts identify their target and track simultaneous resumes independently. A quiet interval ends an excerpt for that target. Returning to a slower polling cadence during a healthy download keeps the excerpt open. Read latency and timed checkpoint writes are available in the worker logs.
 
-Installations can opt into two playback policies per endpoint. With `dominant-download`, the worker tracks established large downloads alongside smaller flows. During a pause it keeps identified secondaries connected, gives newly opened small flows a bounded takeover confirmation beside an established quiet main, gives a brief confirmation window after a recent startup short-window ramp followed by a settling dip, and allows one bounded post-retry slow-trickle rescue after three consecutive six-second windows of sustained dominant sub-threshold growth. With `mature-download`, a previously healthy, long-running stream receives up to three seconds to recover from a slowdown. A sustained deep slowdown can qualify earlier. The existing startup, retry spacing, identity and growth checks still apply.
+Installations can opt into two playback policies per endpoint. With `dominant-download`, the worker tracks established large downloads alongside smaller flows. During a pause it keeps identified secondaries connected, gives newly opened small flows a bounded takeover confirmation beside an established quiet main, gives a brief confirmation window after a recent startup short-window ramp followed by a settling dip, and allows one bounded post-retry slow-trickle rescue after three consecutive six-second windows of sustained dominant sub-threshold growth. With `mature-download`, a previously healthy, long-running single stream receives up to three seconds to recover from a slowdown (a sustained deep slowdown can qualify earlier), while concurrent endpoints reuse paired secondary protection, require dominant share when another peer is actively growing, and give newly opened small flows up to 10 MB / 30 seconds (60 seconds cumulative) beside a quiet established 256 MB main. The existing startup, retry spacing, identity and growth checks still apply.
 
 Continuous installations can declare an optional `workerSlot` (`A` for `vidhub-job-worker`, `B` for `vidhub-job-worker-b`) sharing the single control HEAD for the `budgetScope`. A standby slot whose `installationId` does not match the active control HEAD exits quietly without writes or API calls.
 
 Use the commit-pinned script URL and verify the downloaded bundle with `shasum -a 256 -c SHA256SUMS`. The worker requires an authorized job for the installation.
 
-Code ID `db6013bef155ec27ce7ccfbc4eb9234822ee0b5d3aac60b085bcaf2e1c4c7ddb`
+Code ID `3748a7953d1050485a4fcceff28a3ab75ad660ed4bd82cf773f2c66ce7c63f04`
 
-Bundle SHA-256 `f8fb7bedcc99aea3d66bc65713f0207c6a6a57030e155dede063599b58505650`
+Bundle SHA-256 `c2a4b4915bc999155c6b05ccc5bd0a5365af8718dfff2b6863e4010228d97a13`

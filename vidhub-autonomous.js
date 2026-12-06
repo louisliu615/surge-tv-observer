@@ -1,4 +1,4 @@
-// Version db6013bef155ec27ce7ccfbc4eb9234822ee0b5d3aac60b085bcaf2e1c4c7ddb; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version 3748a7953d1050485a4fcceff28a3ab75ad660ed4bd82cf773f2c66ce7c63f04; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="db6013bef155ec27ce7ccfbc4eb9234822ee0b5d3aac60b085bcaf2e1c4c7ddb";
+const __codeId="3748a7953d1050485a4fcceff28a3ab75ad660ed4bd82cf773f2c66ce7c63f04";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -910,9 +910,15 @@ const FAST_HISTORY_SECONDS=20, RECENT_FAST_SECONDS=10;
 // Require two minutes of threshold-volume before a quiet incumbent can delay a new flow.
 const MAIN_VOLUME_SECONDS=128, SMALL_VOLUME_SECONDS=2;
 const NEW_FLOW_SECONDS=12, MAX_CONTEST_SECONDS=60, SHORT_RAMP_SECONDS=2;
+const VIDHUB_SMALL_VOLUME_SECONDS=5, VIDHUB_NEW_FLOW_SECONDS=30;
+
+function smallChallenger(row,peer,smallVolume){
+  return row.inBytes<smallVolume&&row.inBytes*8<=peer.inBytes;
+}
 
 function observeAppleHistory(f,rates,state,slowBps){
   const {targets,point:p,time_s:t}=f;
+  const vidhub=f.playbackPolicy==='mature-download';
   let main=state.establishedMain;
   let peer=main&&targets.find(r=>fingerprint(r)===main.id);
   if(main&&!peer){delete state.establishedMain;main=null;}
@@ -921,11 +927,11 @@ function observeAppleHistory(f,rates,state,slowBps){
   const dominantActive=p.reliable_read&&p.state==='DOWNLOAD'&&f.unique_main&&leader&&p.main_delta_bytes>0&&
     leaderRate>=p.phase_rate_Bps*.75;
   const fast=dominantActive&&leaderRate>=slowBps*2;
-  // A sole WAIT observation may bootstrap history from the identity's lifetime rate.
+  // VidHub's sole paused main can predate the snapshot's playback history.
   const sole=targets.length===1?targets[0]:null;
-  const provenLifetime=sole&&p.reliable_read&&p.state==='WAIT'&&t>sole.started&&
-    sole.inBytes/(t-sole.started)>=slowBps;
-  const incumbent=fast?leader:(provenLifetime?sole:null);
+  const soleWait=sole&&p.reliable_read&&p.state==='WAIT';
+  const bootstrap=soleWait&&(vidhub||t>sole.started&&sole.inBytes/(t-sole.started)>=slowBps);
+  const incumbent=fast?leader:(bootstrap?sole:null);
   if(incumbent&&incumbent.inBytes>=slowBps*MAIN_VOLUME_SECONDS){
     const id=fingerprint(incumbent);
     if(main?.id!==id)main=state.establishedMain={id,challengedAt:null,lastFastAt:null};
@@ -934,9 +940,14 @@ function observeAppleHistory(f,rates,state,slowBps){
   }
   if(main&&peer&&dominantActive&&leader.id===peer.id&&leaderRate>=slowBps)main.challengedAt=null;
   const peerGrowing=!!peer&&((rates?.get(peer.id)??0)>0||(p.state==='DOWNLOAD'&&leader?.id===peer.id&&p.main_delta_bytes>0));
-  const challenged=!!main&&!!peer&&!peerGrowing&&targets.some(r=>r.id!==peer.id&&r.started>=peer.started&&
-    (main.lastFastAt===null||r.started>main.lastFastAt)&&!state.roles?.sides?.[fingerprint(r)]?.[main.id]);
-  if(challenged&&main.challengedAt===null)main.challengedAt=t;
+  if(main&&peer&&!peerGrowing&&main.challengedAt===null&&targets.some(r=>{
+    if(r.id===peer.id||r.started<peer.started||state.roles?.sides?.[fingerprint(r)]?.[main.id])return false;
+    if(!vidhub)return main.lastFastAt===null||r.started>main.lastFastAt;
+    const growing=(rates?.get(r.id)??0)>0||p.state==='DOWNLOAD'&&leader?.id===r.id&&p.main_delta_bytes>0;
+    return p.reliable_read&&growing&&t-r.started<VIDHUB_NEW_FLOW_SECONDS&&
+      smallChallenger(r,peer,slowBps*VIDHUB_SMALL_VOLUME_SECONDS);
+  }))main.challengedAt=t;
+  if(vidhub){delete state.shortRamp;return;}
   const ramp=state.shortRamp;
   if(ramp&&(!sole||fingerprint(sole)!==ramp.id||!p.reliable_read||
     !['SETTLING','DOWNLOAD'].includes(p.state)||t-ramp.at>=SHORT_RAMP_SECONDS))delete state.shortRamp;
@@ -953,8 +964,9 @@ function fastShortRamp(f,row,slowBps){
 
 function appleHistoryHold(f,row,s,slowBps,rates){
   const t=f.time_s;
+  const vidhub=f.playbackPolicy==='mature-download';
   if(f.targets.length===1){
-    const ramp=s.shortRamp;
+    const ramp=!vidhub&&s.shortRamp;
     if(ramp?.id===fingerprint(row)&&ramp.settled&&t-ramp.at<SHORT_RAMP_SECONDS)
       return {row:null,reason:'recent_short_ramp_confirmation',observation:{
         anchorS:ramp.at,untilS:ramp.at+SHORT_RAMP_SECONDS,shortRateBps:ramp.rate}};
@@ -962,13 +974,14 @@ function appleHistoryHold(f,row,s,slowBps,rates){
   }
   const main=s.establishedMain;
   const peer=main&&f.targets.find(r=>fingerprint(r)===main.id);
+  const smallVolume=slowBps*(vidhub?VIDHUB_SMALL_VOLUME_SECONDS:SMALL_VOLUME_SECONDS);
   if(!peer||row.id===peer.id||main.challengedAt===null||row.started<peer.started||
-    (main.lastFastAt!==null&&row.started<=main.lastFastAt)||!rates||(rates.get(peer.id)??0)>0||
-    row.inBytes>=slowBps*SMALL_VOLUME_SECONDS||row.inBytes*8>peer.inBytes)return null;
-  const untilS=Math.min(main.challengedAt+MAX_CONTEST_SECONDS,row.started+NEW_FLOW_SECONDS);
+    (!vidhub&&main.lastFastAt!==null&&row.started<=main.lastFastAt)||!rates||(rates.get(peer.id)??0)>0||
+    !smallChallenger(row,peer,smallVolume))return null;
+  const untilS=Math.min(main.challengedAt+MAX_CONTEST_SECONDS,row.started+(vidhub?VIDHUB_NEW_FLOW_SECONDS:NEW_FLOW_SECONDS));
   if(t>=untilS)return null;
   return {row:null,reason:'paused_main_takeover_confirmation',observation:{
-    peerId:peer.id,peerBytes:peer.inBytes,anchorS:main.challengedAt,untilS,takeoverBytes:slowBps*SMALL_VOLUME_SECONDS}};
+    peerId:peer.id,peerBytes:peer.inBytes,anchorS:main.challengedAt,untilS,takeoverBytes:smallVolume}};
 }
 
 function streak(previous,id,t){
@@ -1028,7 +1041,7 @@ function observeDominance(f,rates,state,slowBps){
 }
 
 function observePlayback(f,rates,state,slowBps){
-  if(f.playbackPolicy==='dominant-download'){
+  if(f.playbackPolicy==='dominant-download'||f.playbackPolicy==='mature-download'){
     observeAppleHistory(f,rates,state,slowBps);
     observeDominance(f,rates,state,slowBps);
   }
@@ -1055,24 +1068,27 @@ function observePlayback(f,rates,state,slowBps){
 
 function playbackHold(f,row,s,slowBps,rates){
   const t=f.time_s,id=fingerprint(row);
-  if(f.playbackPolicy==='dominant-download'&&f.targets.length>1){
-    const peers=s.roles?.sides[id],lead=s.roles?.lead;
+  const apple=f.playbackPolicy==='dominant-download',vidhub=f.playbackPolicy==='mature-download';
+  if((apple||vidhub)&&f.targets.length>1){
+    const peers=s.roles?.sides?.[id],lead=s.roles?.lead;
     if(peers){
       const latest=Object.values(peers).reduce((a,b)=>a.at>=b.at?a:b);
       return {row:null,reason:'observed_secondary_download',
         observation:{peerId:latest.peerId,anchorS:latest.at,sideRateBps:latest.rate,peerCount:Object.keys(peers).length}};
     }
-    if(lead?.id!==id||t-lead.since<LEAD_SECONDS)
+    if((lead?.id!==id||t-lead.since<LEAD_SECONDS)&&
+      (apple||!rates||[...rates].some(([cid,rate])=>cid!==row.id&&rate>0)))
       return {row:null,reason:'awaiting_dominant_download'};
+    return appleHistoryHold(f,row,s,slowBps,rates);
   }
-  if(f.playbackPolicy==='dominant-download')return appleHistoryHold(f,row,s,slowBps,rates);
-  if(f.playbackPolicy!=='mature-download'||f.targets.length!==1)return null;
+  if(apple)return appleHistoryHold(f,row,s,slowBps,rates);
+  if(!vidhub||f.targets.length!==1)return null;
   if(s.matureDip?.id!==id||s.deep?.id===id&&t-s.deep.since>=DEEP_SECONDS)return null;
   const anchorS=s.matureDip.since;
   if(t-anchorS>=MATURE_DIP_SECONDS)return null;
   return {row:null,reason:'mature_download_dip',observation:{anchorS,untilS:anchorS+MATURE_DIP_SECONDS}};
 }
-module.exports={observeAppleHistory,appleHistoryHold,retainPlaybackPairs,observePlayback,playbackHold,MATURE_DIP_SECONDS,DEEP_SECONDS,FAST_HISTORY_SECONDS,RECENT_FAST_SECONDS};
+module.exports={observeAppleHistory,appleHistoryHold,retainPlaybackPairs,observePlayback,playbackHold,LEAD_SECONDS,MATURE_DIP_SECONDS,DEEP_SECONDS,FAST_HISTORY_SECONDS,RECENT_FAST_SECONDS};
 
 };
 __factories["src/policy/decision-evidence"]=function(module,exports,require){
@@ -1091,7 +1107,7 @@ function explain(pipeline,f,d,first=null){
  const replacement=pipeline.replacement;
  return {version:1,...(f.targetId?{targetId:f.targetId,slowBps:pipeline.slowBps}:{}),...(f.playbackPolicy?{playbackPolicy:f.playbackPolicy}:{}),stage:first?'action_revalidation':'gate_evaluation',frameTimeS:f.time_s,receivedMs:f.received_ms,
   finalReason:d.reason,path:d.reason==='post_retry_slow_trickle'?'post_retry_slow_trickle':d.reason==='stalled_own_successor'?'own_stalled_successor':'productive_download',
-  ...(f.playbackPolicy==='dominant-download'&&main&&s?.roles?.lead?.id===fp(main)?
+  ...((f.playbackPolicy==='dominant-download'||f.playbackPolicy==='mature-download')&&main&&s?.roles?.lead?.id===fp(main)?
     {dominantDownload:{id:main.id,sinceS:s.roles.lead.since,observedSeconds:f.time_s-s.roles.lead.since}}:{}),
   ...(s?.establishedMain?{establishedMain:{id:Number(s.establishedMain.id.split('/')[0]),
     lastFastAtS:s.establishedMain.lastFastAt,challengedAtS:s.establishedMain.challengedAt}}:{}),
