@@ -12,10 +12,10 @@ Recovery excerpts identify their target and track simultaneous resumes independe
 
 Installations can opt into two playback policies per endpoint. With `dominant-download`, the worker tracks established large downloads alongside smaller flows. During a pause it keeps identified secondaries connected, gives newly opened small flows a bounded takeover confirmation beside an established quiet main, gives a brief confirmation window after a recent startup short-window ramp followed by a settling dip, and allows one bounded post-retry slow-trickle rescue after three consecutive six-second windows of sustained dominant sub-threshold growth. With `mature-download`, a previously healthy, long-running single stream receives up to three seconds to recover from a slowdown (a sustained deep slowdown can qualify earlier), while concurrent endpoints reuse paired secondary protection, require dominant share when another peer is actively growing, and give newly opened small flows up to 10 MB / 30 seconds (60 seconds cumulative) beside a quiet established 256 MB main. The existing startup, retry spacing, identity and growth checks still apply.
 
-Continuous installations can declare an optional `workerSlot` (`A` for `vidhub-job-worker`, `B` for `vidhub-job-worker-b`) sharing the single control HEAD for the `budgetScope`. A standby slot whose `installationId` does not match the active control HEAD exits quietly without writes or API calls.
+Continuous installations can declare an optional `workerSlot` (`A` for `vidhub-job-worker`, `B` for `vidhub-job-worker-b`) sharing the single control HEAD for the `budgetScope`. A standby slot whose `installationId` does not match the active control HEAD exits quietly without writes or API calls. Completed-job retention uses a two-stage crash-safe marker (`evidenceRetired` then `pagesRetired` after sweeping action pages) and reuses the validated control HEAD within admission so steady-state batches skip already-retired histories with zero runtime HEAD loads and zero page reads.
 
 Use the commit-pinned script URL and verify the downloaded bundle with `shasum -a 256 -c SHA256SUMS`. The worker requires an authorized job for the installation.
 
-Code ID `32f42a929cd2ed9e2c57cfca2ba36367232f5255c95f8125eeac457c138a654f`
+Code ID `8d79dac72dfb3074e81f03a2f12ca9bf120c38e04bfc27ab73fc27420fa87c25`
 
-Bundle SHA-256 `a62fdb3c8dcfdb01c85cb9c6097418323fcd7921b424c39b76dd310073612ba3`
+Bundle SHA-256 `7ae5f8970c3710db2dc51c069a112211db4690e9767de2095b02629f32df31f4`

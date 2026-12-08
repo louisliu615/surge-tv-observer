@@ -1,4 +1,4 @@
-// Version 32f42a929cd2ed9e2c57cfca2ba36367232f5255c95f8125eeac457c138a654f; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version 8d79dac72dfb3074e81f03a2f12ca9bf120c38e04bfc27ab73fc27420fa87c25; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="32f42a929cd2ed9e2c57cfca2ba36367232f5255c95f8125eeac457c138a654f";
+const __codeId="8d79dac72dfb3074e81f03a2f12ca9bf120c38e04bfc27ab73fc27420fa87c25";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -3658,7 +3658,7 @@ function context(s,o){
     if(revision!==cachedHeader||cachedGrants===null){const h=head();cachedHeader=h.raw;cachedGrants=h.state?.grants;allowance.grants(cachedGrants);}
     return cachedGrants;
   }
-  return {head,peek,transaction,key,put,readGrants};
+  return {head,peek,rawHead:()=>store.read(owner.HEAD),transaction,key,put,readGrants};
 }
 function ownerIdentity(x){return typeof x==='string'&&/^[A-Za-z0-9-]{1,80}$/.test(x);}
 function stopKey(run){return owner.PREFIX+'-'+run+'-stop';}
@@ -3676,7 +3676,11 @@ function runtimeState(o,j,details=true){
   return h.state;
 }
 function status(s,o,runId=null,details=true){
-  const c=context(s,o),h=c.head(),j=h.state?.current;
+  const c=context(s,o);
+  return statusAt(c,c.head(),o,runId,details);
+}
+function statusAt(c,h,o,runId,details){
+  const j=h.state?.current;
   const picked=runId&&j?.task.runId!==runId?h.state?.history.find(x=>x.task.runId===runId):j;
   if(!picked)return {status:runId?'unknown_job':'idle',job:null};
   const result=copy(picked);
@@ -3704,30 +3708,50 @@ function status(s,o,runId=null,details=true){
   return {status:interrupted?'interrupted':result.phase,job:result,runtime,health,nowMs:o.now()};
 }
 const terminal=j=>['cancelled','expired','finished'].includes(j.phase);
-function compactCompleted(s,o){
-  const c=context(s,o),h=c.head();
+function compactCompleted(s,o,c,h){
   const closed=[...(h.state?.history||[]),h.state?.current].filter(j=>['long-v1','continuous-v1'].includes(j?.task.profile)&&j.resultKey&&terminal(j));
   // Keep the four newest completed long-run payloads. Older task summaries and
   // non-reusable run IDs remain; pre-long-v1 and other installations are untouched.
+  const pending=[];
   for(const j of closed.slice(0,-4)){
     const old=owner.parse(o.read(j.resultKey));
     if(old.runId!==j.task.runId||(old.codeId!==o.codeId&&!old.continuous)||!old.closed||!old.terminal||
+      !integer(old.generation)||j.resultKey!==owner.key(old.generation,'state')||
       canonical(JSON.parse(old.binding))!==canonical(j.binding))throw Error('completed_retention_mismatch');
-    const active=owner.head({read:o.read},false);
-    if(active.state?.generation===old.generation)throw Error('cannot_retire_current_head');
-    if(old.evidenceRetired!==true){
-    const summary={evidenceRetired:true,...(old.continuous?{continuous:{scope:old.continuous.scope},retiredPageRange:[(old.continuous.actionGcThrough||0)+1,(old.cancelledReservations===undefined?old.attemptsReserved:old.invocations)]}:{})};
-    for(const key of ['version','generation','runId','codeId','binding','closed','terminal','reason','originMs',
-      'samples','sessions','invocations','attemptsReserved','updatedMs'])summary[key]=old[key];
-    const raw=JSON.stringify(summary);
-    if(c.head().raw!==h.raw||o.write(raw,j.resultKey)!==true||o.read(j.resultKey)!==raw)
-      throw Error('completed_retention_failed');
+    const needsSummary=old.evidenceRetired!==true;
+    if(!needsSummary&&old.pagesRetired===true)continue;
+    const range=old.retiredPageRange??(old.continuous?[(old.continuous.actionGcThrough||0)+1,
+      old.cancelledReservations===undefined?old.attemptsReserved:old.invocations]:[1,schedule.longMaxAttempts]);
+    let summary=old;
+    if(needsSummary){
+      summary={evidenceRetired:true};
+      if(old.continuous){summary.continuous={scope:old.continuous.scope};summary.retiredPageRange=range;}
+      for(const key of ['version','generation','runId','codeId','binding','closed','terminal','reason','originMs',
+        'samples','sessions','invocations','attemptsReserved','updatedMs'])summary[key]=old[key];
     }
-    // A crash after index commit must not permanently skip page reclamation.
-    // Index now refers to a summary; remove only this retired run's bounded pages.
-    const range=old.retiredPageRange??(old.continuous?[(old.continuous.actionGcThrough||0)+1,(old.cancelledReservations===undefined?old.attemptsReserved:old.invocations)]:[1,schedule.longMaxAttempts]);
-    for(let i=range[0];i<=range[1];i++){const k=owner.pageKey(old.runId,i);
-      if(o.read(k)!==null&&(o.write(null,k)!==true||o.read(k)!==null))throw Error('evidence_retention_failed');}
+    pending.push({summary,resultKey:j.resultKey,generation:old.generation,range,needsSummary});
+  }
+  if(!pending.length)return;
+  let runtimeRaw;
+  {
+    const active=owner.head({read:o.read},false);
+    if(pending.some(j=>j.generation===active.state?.generation))throw Error('cannot_retire_current_head');
+    runtimeRaw=active.raw;
+  }
+  const headsMatch=()=>c.rawHead()===h.raw&&o.read(owner.HEAD)===runtimeRaw;
+  function writeSummary(key,value){
+    const raw=JSON.stringify(value);
+    if(!headsMatch()||o.write(raw,key)!==true||o.read(key)!==raw)throw Error('completed_retention_failed');
+  }
+  for(const {summary,resultKey,range,needsSummary} of pending){
+    if(needsSummary)writeSummary(resultKey,summary);
+    // A retry can find any prefix of this range already absent.
+    for(let i=range[0];i<=range[1];i++){
+      const k=owner.pageKey(summary.runId,i);
+      if(o.read(k)!==null&&(!headsMatch()||o.write(null,k)!==true||o.read(k)!==null))
+        throw Error('evidence_retention_failed');
+    }
+    writeSummary(resultKey,{...summary,pagesRetired:true});
   }
 }
 function archive(state,j){state.history.push(j);if(state.history.length>16)state.history.shift();}
@@ -3793,7 +3817,8 @@ function cancel(s,o,runId){
 }
 function admit(s,o,role){
   if(!['worker','peer'].includes(role))throw Error('invalid_role');
-  const c=context(s,o),h=c.peek();
+  const c=context(s,o);
+  let h=c.peek();
   if(s.budgetScope&&role==='worker'&&h.state){
     const previous=JSON.parse(h.state.service);
     if(previous?.budgetScope===s.budgetScope&&previous.installationId!==s.installationId){
@@ -3805,13 +3830,17 @@ function admit(s,o,role){
   const current=c.head(h).state?.current;
   if(!current||terminal(current))return {reason:'idle'};
   if(current.task.kind!=='probe'&&role==='peer')return {reason:'idle'};
-  const view=status(s,o,null,false),j=view.job,now=o.now();
+  function currentHead(){
+    if(c.rawHead()!==h.raw)h=c.head();
+    return h;
+  }
+  const view=statusAt(c,currentHead(),o,null,false),j=view.job,now=o.now();
   if(!j||terminal({...j,phase:view.status})){
     if(j&&view.runtime?.closed&&view.runtime.terminal&&!terminal(current))complete(s,o,j.task.runId,view.runtime.reason);
     return {reason:'idle'};
   }
   if(j.task.kind!=='probe'&&role==='peer')return {reason:'idle'};
-  if(['long-v1','continuous-v1'].includes(j.task.profile)&&role==='worker')compactCompleted(s,o);
+  if(['long-v1','continuous-v1'].includes(j.task.profile)&&role==='worker')compactCompleted(s,o,c,currentHead());
   if(j.task.kind==='execute'&&o.capabilities?.actionsQualified!==true)return {reason:'active_build_not_qualified'};
   if(j.phase==='stopping')return {job:j,reason:'stopping'};
   if(now<j.notBeforeMs)return {reason:'waiting'};
@@ -3841,7 +3870,7 @@ function complete(s,o,runId,reason){
     }
     state.current.phase='finished';state.current.reason=reason;state.current.endedMs=o.now();return state;
   });
-  if(['long-v1','continuous-v1'].includes(state.current.task.profile))compactCompleted(s,o);
+  if(['long-v1','continuous-v1'].includes(state.current.task.profile))compactCompleted(s,o,c,c.head());
   return state;
 }
 // expectedBuild remains an immutable baseline in saved bindings. An application
