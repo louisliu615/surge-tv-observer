@@ -1,4 +1,4 @@
-// Version 1af3736b6c228ab4e3835c64d57559ad203e7ddaf43e775c0de2a7f59d7a7e5a; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version 32f42a929cd2ed9e2c57cfca2ba36367232f5255c95f8125eeac457c138a654f; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="1af3736b6c228ab4e3835c64d57559ad203e7ddaf43e775c0de2a7f59d7a7e5a";
+const __codeId="32f42a929cd2ed9e2c57cfca2ba36367232f5255c95f8125eeac457c138a654f";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -1979,6 +1979,10 @@ const {explain}=require('../policy/decision-evidence');
 const fresh=()=>({version:1,timeline:[],decisions:[],decisionsDropped:0,lastDecisionKey:null,
   lastObservedBytes:0,retiredGenerations:0,generations:[],maxSavedBytes:0});
 const integer=x=>Number.isSafeInteger(x)&&x>=0;
+// Legacy maxima have no time. An equal observation can date them for the first time.
+function shouldRecordPeak(value,maximum,atMs){
+  return maximum===undefined||value>maximum||(value===maximum&&atMs===undefined);
+}
 function readBucket(ms){return ms<=10?0:ms<=25?1:ms<=50?2:ms<=100?3:4;}
 function capacityFrame(e,skipped,t){
   if(!skipped&&!e.targetCapacitySkips?.active)return null;
@@ -2010,7 +2014,10 @@ function notePersistDuration(s,t,ms){
   const bin=currentBin(s,t);
   if(bin){
     bin.persistTimedCount=(bin.persistTimedCount??0)+1;
-    bin.persistMsSum=(bin.persistMsSum??0)+d;bin.maxPersistMs=Math.max(bin.maxPersistMs??0,d);
+    bin.persistMsSum=(bin.persistMsSum??0)+d;
+    if(shouldRecordPeak(d,bin.maxPersistMs,bin.maxPersistAtMs)){
+      bin.maxPersistMs=d;bin.maxPersistAtMs=t;
+    }
   }
 }
 function observe(s,f,d,compact,pipeline,meta=null){
@@ -2036,7 +2043,9 @@ function observe(s,f,d,compact,pipeline,meta=null){
     bin.readMsSum=(bin.readMsSum??0)+rm;
     if(!Array.isArray(bin.readMsBuckets))bin.readMsBuckets=[0,0,0,0,0];
     bin.readMsBuckets[readBucket(rm)]++;
-    if(meta&&integer(meta.activeReqs))bin.maxActiveReqs=Math.max(bin.maxActiveReqs??0,meta.activeReqs);
+    if(meta&&integer(meta.activeReqs)&&shouldRecordPeak(meta.activeReqs,bin.maxActiveReqs,bin.maxActiveReqsAtMs)){
+      bin.maxActiveReqs=meta.activeReqs;bin.maxActiveReqsAtMs=t;
+    }
   }
   // Bounded excerpts include protected candidates, not just dispatched actions.
   const coreRecovery=['start_one_recovery_observation','bounded_recovery_observation'].includes(f.point.decision_reason);
@@ -2176,7 +2185,7 @@ function retire(s,store,owned,keep=2){
     e.generations.shift();e.retiredGenerations++;
   }
 }
-function validate(e){
+function validate(e,runStartedMs,updatedMs){
   if(e&&'targetCapacitySkips' in e){
     const c=e.targetCapacitySkips;
     if(!c||Object.keys(c).sort().join()!=='active,frames,lastSkippedMs,maxSkippedHosts'||
@@ -2200,10 +2209,15 @@ function validate(e){
       ('readMsSum' in b&&!integer(b.readMsSum))||
       ('readMsBuckets' in b&&(!Array.isArray(b.readMsBuckets)||b.readMsBuckets.length!==5||!b.readMsBuckets.every(integer)))||
       ('maxActiveReqs' in b&&!integer(b.maxActiveReqs))||
+      ('maxActiveReqsAtMs' in b&&(!('maxActiveReqs' in b)||!integer(b.maxActiveReqsAtMs)||
+        !(b.startMs<=b.maxActiveReqsAtMs&&b.maxActiveReqsAtMs<=b.endMs)))||
       ('persistCount' in b&&!integer(b.persistCount))||
       ('persistTimedCount' in b&&!integer(b.persistTimedCount))||
       ('persistMsSum' in b&&!integer(b.persistMsSum))||
-      ('maxPersistMs' in b&&!integer(b.maxPersistMs))))
+      ('maxPersistMs' in b&&!integer(b.maxPersistMs))||
+      ('maxPersistAtMs' in b&&(!('maxPersistMs' in b)||!integer(b.maxPersistAtMs)||!(b.startMs<=b.maxPersistAtMs)||
+        (runStartedMs!==undefined&&Math.floor((b.maxPersistAtMs-runStartedMs)/300000)!==b.index)||
+        (updatedMs!==undefined&&b.maxPersistAtMs>updatedMs)))))
     throw Error('invalid_long_evidence');
 }
 module.exports={fresh,observe,boundAction,retire,validate,recordRevalidateReject,flush,capacityFrame,encodeRoot,
@@ -2899,7 +2913,7 @@ function validateHandoff(s,b){
       !integer(a.cancelledMs)||a.cancelledMs<a.reservedMs||a.cancelledMs>s.updatedMs||a.dispatched!==false||
       typeof a.reason!=='string'||!/^[a-z_]{1,80}$/.test(a.reason)))throw Error('invalid_dispatch_cancellations');
   if(b.profile==='long-v1'||cont){
-    evidence.validate(s.longEvidence);
+    evidence.validate(s.longEvidence,s.runStartedMs,s.updatedMs);
     const skips=s.longEvidence.targetCapacitySkips;
     if(skips&&(skips.frames>s.samples||skips.lastSkippedMs>s.updatedMs))throw Error('invalid_long_evidence');
     if(!s.pipeline.review||!integer(s.sessionHistoryDropped)||s.sessionHistory.length>16)
@@ -2928,6 +2942,8 @@ function start(o){
   const done=(reason,extra={})=>o.done({reason,...extra});
   if(!b||b.enabled!==true){done('disabled');return;}
   validate(b);const rules=targetRules(b);
+  const prefixes=rules.map(rule=>(rule.host??rule.hostPattern.split('*')[0]).replace(/[.*+?^$(){}|[\]\\]/g,'\\$&'));
+  const urlPrefilter=new RegExp('^(?:https://)?(?:'+prefixes.join('|')+')','i');
   if(b.mode!=='observe'&&o.capabilities?.actionsQualified!==true){done('active_build_not_qualified');return;}
   if(!/^[A-Za-z0-9-]{1,80}$/.test(o.sessionId)||!/^[a-f0-9]{64}$/.test(o.codeId))throw Error('invalid_runtime_identity');
   const binding=JSON.stringify(b),store={read:o.readStore,write:(k,v)=>o.writeStore(v,k)};
@@ -3296,6 +3312,7 @@ function start(o){
       for(const r of payload.requests){
         if(r&&typeof r==='object'&&r.id!==undefined)idCounts.set(r.id,(idCounts.get(r.id)||0)+1);
         if(!r||r.local!==true||r.deviceName!==b.deviceName||r.completed!==false||r.failed!==false)continue;
+        if(typeof r.URL!=='string'||!urlPrefilter.test(r.URL))continue;
         const dest=endpoint(r.URL);
         if(dest&&rules.some(rule=>matchesTarget(rule,dest.host,dest.port)))relevant.push(r);
       }

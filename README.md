@@ -8,7 +8,7 @@ Installations can configure up to eight non-overlapping target rules and retain 
 
 Each slot retains up to 1,024 connection identities in a compact lossless snapshot format and preserves four-second startup protection on identity reuse. Multi-target snapshots store a single copy of each slot plus the handoff action summary (forward-compatible with v1 snapshots). Root persistence enforces a 504 KiB UTF-8 ceiling on non-terminal writes (reserving 8 KiB for terminal closure and fault persistence), trimming optional observation excerpts first while preserving active bins, omitted sample/byte summaries, action ledgers, quota accounting, and recovery state.
 
-Recovery excerpts identify their target and track simultaneous resumes independently. A quiet interval ends an excerpt for that target. Returning to a slower polling cadence during a healthy download keeps the excerpt open. Read latency and timed checkpoint writes are available in the worker logs.
+Recovery excerpts identify their target and track simultaneous resumes independently. A quiet interval ends an excerpt for that target. Returning to a slower polling cadence during a healthy download keeps the excerpt open. Read latency, timed checkpoint writes, and five-minute peak timestamps (`maxActiveReqsAtMs`, `maxPersistAtMs`) are available in the worker telemetry. Active-request scanning prefilters unrelated URLs before full endpoint parsing and rule matching while preserving full-list ID collision checks and identical selection semantics.
 
 Installations can opt into two playback policies per endpoint. With `dominant-download`, the worker tracks established large downloads alongside smaller flows. During a pause it keeps identified secondaries connected, gives newly opened small flows a bounded takeover confirmation beside an established quiet main, gives a brief confirmation window after a recent startup short-window ramp followed by a settling dip, and allows one bounded post-retry slow-trickle rescue after three consecutive six-second windows of sustained dominant sub-threshold growth. With `mature-download`, a previously healthy, long-running single stream receives up to three seconds to recover from a slowdown (a sustained deep slowdown can qualify earlier), while concurrent endpoints reuse paired secondary protection, require dominant share when another peer is actively growing, and give newly opened small flows up to 10 MB / 30 seconds (60 seconds cumulative) beside a quiet established 256 MB main. The existing startup, retry spacing, identity and growth checks still apply.
 
@@ -16,6 +16,6 @@ Continuous installations can declare an optional `workerSlot` (`A` for `vidhub-j
 
 Use the commit-pinned script URL and verify the downloaded bundle with `shasum -a 256 -c SHA256SUMS`. The worker requires an authorized job for the installation.
 
-Code ID `1af3736b6c228ab4e3835c64d57559ad203e7ddaf43e775c0de2a7f59d7a7e5a`
+Code ID `32f42a929cd2ed9e2c57cfca2ba36367232f5255c95f8125eeac457c138a654f`
 
-Bundle SHA-256 `56efaa6ec61170a722652221aa2cee9ad70d5ce423605d0f6318d0bdb68a46e5`
+Bundle SHA-256 `a62fdb3c8dcfdb01c85cb9c6097418323fcd7921b424c39b76dd310073612ba3`
