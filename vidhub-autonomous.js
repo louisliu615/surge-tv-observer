@@ -1,4 +1,4 @@
-// Version 3748a7953d1050485a4fcceff28a3ab75ad660ed4bd82cf773f2c66ce7c63f04; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
+// Version 1af3736b6c228ab4e3835c64d57559ad203e7ddaf43e775c0de2a7f59d7a7e5a; phase: isolated configurable target policies; per-target identity rebaseline; fresh dispatch revalidation; configurable quota with explicit unlimited continuous mode; action-trial build; runtime acceptance pending.
 (function(){'use strict';
 let __binding;
 const __factories=Object.create(null),__cache=Object.create(null);
@@ -10,7 +10,7 @@ function __require(id){
   if(s==='..')p.pop();else if(s!=='.')p.push(s);}return __require(p.join('/'));};
  __factories[id](m,m.exports,require);return m.exports;
 }
-const __codeId="3748a7953d1050485a4fcceff28a3ab75ad660ed4bd82cf773f2c66ce7c63f04";
+const __codeId="1af3736b6c228ab4e3835c64d57559ad203e7ddaf43e775c0de2a7f59d7a7e5a";
 const __capabilities=Object.freeze({"actionsQualified": true});
 __factories["src/core/target-scope"]=function(module,exports,require){
 'use strict';
@@ -1424,9 +1424,7 @@ class Pipeline{
     }
     for(const row of targets){
       this.seen.set(row.id,fingerprint(row));
-      if(this.continuous&&this.seen.size>1024){const present=new Set(mapped.map(r=>r.id));
-        for(const id of this.seen.keys())if(!present.has(id)){this.seen.delete(id);break;}}
-      if(this.seen.size>(this.review?1024:256))throw Error('identity_history_capacity');
+      if(!this.continuous&&this.seen.size>(this.review?1024:256))throw Error('identity_history_capacity');
     }
     this.lastTime=time_s;this.playbackPolicy=playbackPolicy;
     const point=this.detector.ingest({time_s,read_ms,targets:mapped});
@@ -1442,6 +1440,7 @@ class Pipeline{
     }
     const emptyGapS=this.sampling?(this.sampling.periodMs===ABSENT||this.sampling.fastReads===0?ABSENT/1000+.5:1.5):1.5;
     if(this.review)this.review.ingest(frame,this.continuous?this.detector.lastConnRates:null,emptyGapS,previous);
+    if(this.continuous&&this.seen.size>1024)this.trimSeen(targets);
     if(this.sampling){
       frame.sampling=this.sampling.ingest(frame);
       // Identity rebaseline discarded the old sampler before this frame was measured.
@@ -1450,6 +1449,21 @@ class Pipeline{
     return frame;
   }
   clearAbsence(){this.review?.clearAbsence();}
+  trimSeen(targets){
+    const r=this.review.s,keep=new Set(targets.map(fingerprint));
+    for(const track of [r.establishedMain,r.shortRamp,r.deep,r.matureDip,r.roles?.lead,r.trickle]){
+      if(track?.id)keep.add(track.id);
+    }
+    for(const [side,peers] of Object.entries(r.roles?.sides??{})){
+      keep.add(side);for(const peer of Object.keys(peers))keep.add(peer);
+    }
+    for(const candidate of Object.keys(r.trickle?.cand??{}))keep.add(candidate);
+    for(const [id,fp] of this.seen){
+      if(!keep.has(fp))this.seen.delete(id);
+      if(this.seen.size===1024)return;
+    }
+    throw Error('identity_history_capacity');
+  }
   rebaselineIdentity(nowMs,targets){
     // No old rate/startup/replacement evidence may cross a changed identity.
     // Preserve cumulative bytes and own-action clocks, including the 5 s gate.
@@ -1569,6 +1583,22 @@ __factories["src/autonomous/ownership"]=function(module,exports,require){
 const schedule=require('./schedule');
 const PREFIX='vidhub-autonomous-v1';
 const HEAD=PREFIX+'-head';
+const MAX_STATE=524288;
+// Store-only control scripts also use this function. TV JSC need not have TextEncoder.
+function byteLength(text){
+  let bytes=text.length;
+  for(let i=0;i<text.length;i++){
+    const code=text.charCodeAt(i);
+    if(code<128)continue;
+    if(code<2048){bytes++;continue;}
+    bytes+=2;
+    if(code>=0xd800&&code<=0xdbff){
+      const low=text.charCodeAt(i+1);
+      if(low>=0xdc00&&low<=0xdfff)i++;
+    }
+  }
+  return bytes;
+}
 const key=(g,s)=>PREFIX+'-g'+g+'-'+s;
 const integer=x=>Number.isSafeInteger(x)&&x>=0;
 const identity=x=>typeof x==='string'&&/^[A-Za-z0-9-]{1,80}$/.test(x);
@@ -1591,8 +1621,8 @@ function claim(store,g,id){
   }
   return step.value;
 }
-function parse(raw,max=524288){
-  if(typeof raw!=='string'||raw.length>max)throw Error('invalid_saved_state');
+function parse(raw,max=MAX_STATE){
+  if(typeof raw!=='string'||raw.length>max||(raw.length*3>max&&byteLength(raw)>max))throw Error('invalid_saved_state');
   const x=JSON.parse(raw);
   if(!x||typeof x!=='object'||Array.isArray(x))throw Error('invalid_saved_state');
   return x;
@@ -1634,7 +1664,7 @@ function writer(store){
       if(!cache.has(k)){
         const detail={};for(const field of DETAIL)if(a[field]!==undefined)detail[field]=a[field];
         const raw=JSON.stringify({version:1,runId:s.runId,codeId:s.codeId,sequence:a.sequence,detail});
-        if(raw.length>16384)throw Error('evidence_page_capacity');
+        if(byteLength(raw)>16384)throw Error('evidence_page_capacity');
         const existing=store.read(k);
         if(existing!==null&&existing!==raw)throw Error('immutable_evidence_changed');
         if(existing===null&&(store.write(k,raw)!==true||store.read(k)!==raw))throw Error('evidence_write_failed');
@@ -1684,7 +1714,7 @@ function head(store,details=true){
 // is never reopened: after its commit deadline, every writer from that slot is
 // fenced out and a later slot uses a fresh generation. No wall-clock lease is
 // inferred for legacy/control callers that do not pass this option.
-function begin(store,parent,runId,sessionId,codeId,makeState,recoveryAt=null,admission=null){
+function begin(store,parent,runId,sessionId,codeId,makeState,recoveryAt=null,admission=null,encodeRoot=null){
   let generation=parent.value?parent.value.generation+1:0,deadline=null,slotStart=null;
   if(admission!==null){
     const t=admission.now(),anchor=parent.state?.sessionStartedMs;
@@ -1707,13 +1737,13 @@ function begin(store,parent,runId,sessionId,codeId,makeState,recoveryAt=null,adm
   if(!claim(fencedStore,generation,sessionId))return {accepted:false,reason:'splitter_not_won'};
   if(store.read(HEAD)!==parent.raw)throw Error('parent_changed_during_claim');
   const h={version:1,generation,runId,sessionId,codeId};
-  const s=makeState(h);const raw=writer(fencedStore)(s),header=JSON.stringify(h);
-  if(raw.length>524288||fencedStore.write(key(generation,'state'),raw)!==true||
+  const s=makeState(h),encode=writer(fencedStore),raw=encodeRoot?encodeRoot(s,encode):encode(s),header=JSON.stringify(h);
+  if(byteLength(raw)>MAX_STATE||fencedStore.write(key(generation,'state'),raw)!==true||
     store.read(key(generation,'state'))!==raw)throw Error('initial_state_write_failed');
   if(fencedStore.write(HEAD,header)!==true||store.read(HEAD)!==header)throw Error('head_write_failed');
   return {accepted:true,header,state:s};
 }
-module.exports={PREFIX,HEAD,key,splitter,claim,parse,head,begin,hydrate,writer,health,pageKey};
+module.exports={PREFIX,HEAD,MAX_STATE,byteLength,key,splitter,claim,parse,head,begin,hydrate,writer,health,pageKey};
 
 };
 __factories["src/autonomous/snapshot"]=function(module,exports,require){
@@ -1731,6 +1761,51 @@ function pairs(x,limit){
   if(!Array.isArray(x)||x.length>limit||x.some(r=>!Array.isArray(r)||r.length!==2)||
     new Set(x.map(r=>r[0])).size!==x.length)throw Error('snapshot_pairs');
   return x;
+}
+function validFingerprint(id,fp){
+  if(!integer(id)||typeof fp!=='string'||fp.length>100)return false;
+  const parts=fp.split('/');
+  if(parts.length!==3)return false;
+  const [key,start,e]=parts,started=Number(start),engine=Number(e);
+  return key===String(id)&&finite(started)&&started>0&&String(started)===start&&
+    integer(engine)&&String(engine)===e;
+}
+// Numeric IDs are normally close together and a slot normally shares one engine.
+// Keep start dates as their original decimal text, including sub-millisecond precision.
+function packSeen(map){
+  const rows=[...map];
+  if(rows.length<16)return rows;
+  const ids=[],starts=[];
+  let engine=null,engines=null,prefix=null,previous=0;
+  for(const [id,fp] of rows){
+    if(!validFingerprint(id,fp))return rows;
+    const [,start,e]=fp.split('/');
+    if(engine===null)engine=Number(e);
+    if(engine!==Number(e)&&engines===null)engines=Array(ids.length).fill(engine);
+    if(engines!==null)engines.push(Number(e));
+    ids.push(id-previous);previous=id;starts.push(start);
+    if(prefix===null)prefix=start;
+    else while(!start.startsWith(prefix))prefix=prefix.slice(0,-1);
+  }
+  return {engine:engines??engine,ids,prefix,starts:starts.map(s=>s.slice(prefix.length)).join(',')};
+}
+function unpackSeen(x,limit){
+  if(Array.isArray(x))return pairs(x,limit);
+  exact(x,['engine','ids','prefix','starts']);
+  if(!Array.isArray(x.ids)||!x.ids.length||x.ids.length>limit||
+    typeof x.prefix!=='string'||x.prefix.length>24||typeof x.starts!=='string')throw Error('snapshot_seen');
+  const engines=Array.isArray(x.engine)?x.engine:null;
+  if(engines?engines.length!==x.ids.length||!engines.every(integer):!integer(x.engine))throw Error('snapshot_seen');
+  const starts=x.starts.split(',');
+  if(starts.length!==x.ids.length)throw Error('snapshot_seen');
+  let id=0;
+  return pairs(x.ids.map((delta,i)=>{
+    id+=delta;
+    const start=x.prefix+starts[i],number=Number(start);
+    if(!Number.isSafeInteger(delta)||!integer(id)||!finite(number)||number<=0||String(number)!==start)
+      throw Error('snapshot_seen');
+    return [id,id+'/'+start+'/'+(engines?engines[i]:x.engine)];
+  }),limit);
 }
 function inspectJSON(x,depth=0){
   if(depth>15)throw Error('snapshot_depth');
@@ -1754,7 +1829,7 @@ function capture(p){
     gate:{episode:p.gate.episode,recoveryUsed:p.gate.recoveryUsed,holdUntil:p.gate.holdUntil,
       ...(p.continuous&&p.gate.holdStart!==null?{holdStart:p.gate.holdStart}:{})},
     replacement:p.replacement?{old:p.replacement.old,known:[...p.replacement.known],growing:[...p.replacement.growing],
-      absent:p.replacement.absent,previous:p.replacement.previous}:null,seen:[...p.seen],lastTime:p.lastTime});
+      absent:p.replacement.absent,previous:p.replacement.previous}:null,seen:p.continuous?packSeen(p.seen):[...p.seen],lastTime:p.lastTime});
 }
 function restore(x){
   if(x.patternTargets){
@@ -1770,6 +1845,10 @@ function restore(x){
   if(x.version!==1||!(x.lastTime===null||finite(x.lastTime)))throw Error('snapshot_version');
   if('continuous' in x&&x.continuous!==true)throw Error('snapshot_profile');
   const p=new Pipeline(x.continuous?'continuous-v1':'review' in x?'long-v1':null,x.scope??null,x.slowBps??2000000);if(x.scope)p.explicitScope=true;if(!p.detector.restore(x.core))throw Error('snapshot_core');
+  const seen=unpackSeen(x.seen,p.review?1024:256);
+  if(seen.some(([id,fp])=>!validFingerprint(id,fp)))throw Error('snapshot_seen');
+  // All playback and trickle checks below consume the same validated legacy shape.
+  x={...x,seen};
   if('sampling' in x)p.enableWaitSampling(x.sampling);
   if(p.review){
     const r=x.review;
@@ -1878,8 +1957,6 @@ function restore(x){
     !(x.gate.holdUntil===null||finite(x.gate.holdUntil))||
     ('holdStart' in x.gate&&!(x.gate.holdStart===null||finite(x.gate.holdStart))))throw Error('snapshot_gate');
   Object.assign(p.gate,{holdStart:null},x.gate);
-  const seen=pairs(x.seen,p.review?1024:256);
-  if(seen.some(([id,fp])=>!integer(id)||typeof fp!=='string'))throw Error('snapshot_seen');
   p.seen=new Map(seen);p.lastTime=x.lastTime;
   if(x.replacement){const r=x.replacement;exact(r,['old','known','growing','absent','previous']);
     if(typeof r.old!=='string'||!integer(r.absent)||r.absent>2||
@@ -1897,12 +1974,20 @@ module.exports={capture,restore,inspectJSON};
 __factories["src/autonomous/long-evidence"]=function(module,exports,require){
 'use strict';
 const owner=require('./ownership');
-const {byteLength}=require('../core/runner');
+const {byteLength,MAX_STATE}=owner;
 const {explain}=require('../policy/decision-evidence');
 const fresh=()=>({version:1,timeline:[],decisions:[],decisionsDropped:0,lastDecisionKey:null,
   lastObservedBytes:0,retiredGenerations:0,generations:[],maxSavedBytes:0});
 const integer=x=>Number.isSafeInteger(x)&&x>=0;
 function readBucket(ms){return ms<=10?0:ms<=25?1:ms<=50?2:ms<=100?3:4;}
+function capacityFrame(e,skipped,t){
+  if(!skipped&&!e.targetCapacitySkips?.active)return null;
+  const c=e.targetCapacitySkips??(e.targetCapacitySkips={frames:0,maxSkippedHosts:0,lastSkippedMs:0,active:false});
+  const wasActive=c.active;c.active=skipped>0;
+  if(skipped){c.frames++;c.maxSkippedHosts=Math.max(c.maxSkippedHosts,skipped);c.lastSkippedMs=t;}
+  if(wasActive===c.active)return null;
+  return c.active?'target_capacity_enter':'target_capacity_exit';
+}
 function currentBin(s,t){
   const e=s.longEvidence;if(!e||!e.timeline.length)return null;
   const bin=e.timeline.at(-1),index=Math.floor((t-s.runStartedMs)/300000);
@@ -2031,6 +2116,51 @@ function boundAction(a){
     a.detailSamplesOmitted=(a.detailSamplesOmitted||0)+rows.length-smaller.length;a[name]=smaller;
   }
 }
+// Leave 8 KiB room on non-terminal writes so closure, fault records and the
+// next ownership header always fit within MAX_STATE.
+const TERMINAL_RESERVE=8192;
+function encodeRoot(s,encode){
+  let raw=encode(s),bytes=byteLength(raw);
+  const terminal=!!(s.closed&&s.terminal),limit=terminal?MAX_STATE:MAX_STATE-TERMINAL_RESERVE;
+  const goal=limit,e=s.longEvidence;
+  if(e&&bytes>goal){
+    const sampling=s.samplingEvidence;
+    const lists=[
+      [e,'decisions','decisionsDropped'],[e,'suppressedLowSpeed','suppressedLowSpeedDropped'],
+      [sampling,'resumes','resumesDropped'],[s,'recent','recentBudgetOmitted'],
+      [s,'events','eventsBudgetOmitted'],[e,'timeline','timelineBudgetOmitted'],[sampling,'bins','binsBudgetOmitted']
+    ];
+    for(let pass=0;pass<3&&bytes>goal;pass++){
+      let droppedAny=false;
+      for(const [record,key,counter] of lists){
+        const rows=record?.[key];
+        if(!rows?.length)continue;
+        const keepLast=key==='timeline'||key==='bins'?1:0;
+        // Keep fault, closure and dispatch events, and preserve the current active bin.
+        for(let i=0;rows.length-i>keepLast&&bytes>goal;){
+          if(key==='events'&&!['replacement_observed','session_started','download_origin','target_capacity_enter','target_capacity_exit'].includes(rows[i].type)){i++;continue;}
+          const item=rows[i];
+          const prior=record[counter],alreadyDropped=key==='resumes'?record.resumesTotal-rows.length:0;
+          const next=(prior??alreadyDropped)+1;
+          bytes+=String(next).length+(prior===undefined?counter.length+4:-String(prior).length);
+          bytes-=byteLength(JSON.stringify(item))+(rows.length>1?1:0);
+          rows.splice(i,1);record[counter]=next;droppedAny=true;
+          if(key==='timeline'){
+            record.timelineBudgetOmittedSamples=(record.timelineBudgetOmittedSamples??0)+(item.samples||0);
+            record.timelineBudgetOmittedBytes=(record.timelineBudgetOmittedBytes??0)+(item.bytes||0);
+          }
+        }
+        if(bytes<=goal)break;
+      }
+      if(!droppedAny)break;
+      raw=encode(s);bytes=byteLength(raw);
+    }
+  }
+  if(bytes>limit)throw Error('evidence_capacity');
+  // Record the actual stored-root measurement at the following checkpoint.
+  if(e)e.maxRootBytes=Math.max(e.maxRootBytes??0,bytes);
+  return raw;
+}
 function retire(s,store,owned,keep=2){
   const e=s.longEvidence;
   while(e.generations.length>keep){
@@ -2047,10 +2177,19 @@ function retire(s,store,owned,keep=2){
   }
 }
 function validate(e){
+  if(e&&'targetCapacitySkips' in e){
+    const c=e.targetCapacitySkips;
+    if(!c||Object.keys(c).sort().join()!=='active,frames,lastSkippedMs,maxSkippedHosts'||
+      typeof c.active!=='boolean'||!integer(c.frames)||!c.frames||!integer(c.maxSkippedHosts)||
+      !c.maxSkippedHosts||c.maxSkippedHosts>10000||!integer(c.lastSkippedMs))throw Error('invalid_long_evidence');
+  }
   if(!e||e.version!==1||!Array.isArray(e.timeline)||e.timeline.length>291||
     !Array.isArray(e.decisions)||e.decisions.length>24||!Array.isArray(e.generations)||e.generations.length>3||
     e.generations.some(x=>!Number.isSafeInteger(x)||x<0)||
-    !['decisionsDropped','retiredGenerations','maxSavedBytes','lastObservedBytes'].every(k=>Number.isFinite(e[k])&&e[k]>=0)||
+    !['decisionsDropped','retiredGenerations','maxSavedBytes','lastObservedBytes'].every(k=>integer(e[k]))||
+    ('timelineBudgetOmitted' in e&&!integer(e.timelineBudgetOmitted))||
+    ('timelineBudgetOmittedSamples' in e&&!integer(e.timelineBudgetOmittedSamples))||
+    ('timelineBudgetOmittedBytes' in e&&!integer(e.timelineBudgetOmittedBytes))||
     ('suppressedLowSpeed' in e&&(!Array.isArray(e.suppressedLowSpeed)||e.suppressedLowSpeed.length>24))||
     ('suppressedLowSpeedDropped' in e&&!(Number.isSafeInteger(e.suppressedLowSpeedDropped)&&e.suppressedLowSpeedDropped>=0))||
     ('revalidateRejects' in e&&(!e.revalidateRejects||typeof e.revalidateRejects!=='object'||Array.isArray(e.revalidateRejects)))||
@@ -2067,7 +2206,7 @@ function validate(e){
       ('maxPersistMs' in b&&!integer(b.maxPersistMs))))
     throw Error('invalid_long_evidence');
 }
-module.exports={fresh,observe,boundAction,retire,validate,recordRevalidateReject,flush,
+module.exports={fresh,observe,boundAction,retire,validate,recordRevalidateReject,flush,capacityFrame,encodeRoot,
   notePersistStart,notePersistDuration};
 
 };
@@ -2090,7 +2229,13 @@ function validate(d){
       !['lastCheckpointMs','lastSuccessfulReadMs','previousDeadlineMs','expectedEngine','observedEngine']
         .every(k=>f[k]===null||integer(f[k])))throw Error('invalid_diagnostic_fault');
     if(f.type==='identity_rebaseline'){
-      const x=f.identity,fp=v=>typeof v==='string'&&/^[0-9]+\/[0-9]+(?:\.[0-9]+)?\/[0-9]+$/.test(v)&&v.length<=100;
+      const x=f.identity,fp=v=>{
+        if(typeof v!=='string'||v.length>100)return false;
+        const parts=v.split('/');
+        if(parts.length!==3)return false;
+        const [k,s,e]=parts,sn=Number(s),en=Number(e);
+        return /^[0-9]+$/.test(k)&&Number.isFinite(sn)&&sn>0&&String(sn)===s&&integer(en)&&String(en)===e;
+      };
       if(!x||!(x.targetId===null||typeof x.targetId==='string'&&x.targetId.length<=64)||
         !Array.isArray(x.changes)||x.changes.length<1||x.changes.length>8||
         x.changes.some(c=>!integer(c.id)||!fp(c.previous)||!fp(c.current)||c.previous===c.current||
@@ -2145,7 +2290,9 @@ function validate(e,samples){
   if(!e||e.version!==1||e.waitPeriodMs!==WAIT||!integer(e.baselineSamples)||!cells(e.totals)||
     e.baselineSamples+sum(e.totals)!==samples||!integer(e.resumesTotal)||!integer(e.unmeasuredWaitExits)||
     !Array.isArray(e.bins)||e.bins.length>MAX_BINS||!Array.isArray(e.resumes)||
-    e.resumes.length!==Math.min(e.resumesTotal,MAX_RESUMES)||
+    ('binsBudgetOmitted' in e&&!integer(e.binsBudgetOmitted))||
+    e.resumes.length>MAX_RESUMES||(e.resumesDropped===undefined?e.resumes.length!==Math.min(e.resumesTotal,MAX_RESUMES):
+      !integer(e.resumesDropped)||e.resumes.length+e.resumesDropped!==e.resumesTotal)||
     e.bins.some((b,i)=>!integer(b.index)||!integer(b.startMs)||!integer(b.endMs)||b.endMs<b.startMs||
       !cells(b.counts)||i>0&&b.index<=e.bins[i-1].index)||
     e.totals.some((v,i)=>e.bins.reduce((n,b)=>n+b.counts[i],0)>v)||
@@ -2228,7 +2375,9 @@ class SamplingEvidence {
               lastUnchangedRead:[prior.startMs,prior.endMs],firstGrowthRead:[start,t],
               observationBoundMs:t-prior.startMs,growthBytes:growth,updatedMs:t,
               firstFastReadMs:null,firstDownloadMs:null,guardUntilMs:null,firstEligibleMs:null,endMs:null,endReason:null};
-            e.resumes.push(event);if(e.resumes.length>MAX_RESUMES)e.resumes.shift();
+            e.resumes.push(event);if(e.resumes.length>MAX_RESUMES){
+              e.resumes.shift();if(e.resumesDropped!==undefined)e.resumesDropped++;
+            }
             const existing=this.openByTarget.get(tid);
             if(existing){existing.endMs=Math.max(existing.updatedMs,t);existing.endReason='identity_changed';}
             this.openByTarget.set(tid,event);
@@ -2458,11 +2607,15 @@ __factories["src/target-set"]=function(module,exports,require){
 'use strict';
 // One API read, isolated policy state per endpoint, one shared action budget.
 const {Pipeline}=require('./pipeline');
-const {targetRules,matchesTarget}=require('./autonomous/jobs');
+const {MAX_TARGETS,targetRules,matchesTarget}=require('./autonomous/jobs');
 const {endpoint}=require('./core/adapter');
 const {ABSENT}=require('./policy/wait-sampling');
 const snapshots=require('./autonomous/snapshot');
 const scope=(b,r)=>({host:r.host,port:r.port,deviceName:b.deviceName});
+function actionSummary(base){
+  const {actionAt,old,resumed,rescues}=base.review;
+  return {own:base.own,review:{actionAt,old,resumed,rescues}};
+}
 class TargetSet{
   constructor(profile,b){
     if(new.target===TargetSet&&b.targets?.some(r=>r.hostPattern))return new PatternTargets(profile,b);
@@ -2535,27 +2688,29 @@ class TargetSet{
   rebaseline(t,fn){this.pipelines=this.pipelines.map(p=>fn(p,t));this.periodMs=100;return this;}
   capture(){
     const pipelines=this.pipelines.map(snapshots.capture),base=pipelines[this.lastActionId];
-    return {...base,targetSet:{version:1,profile:this.profile,rules:this.rules,deviceName:this.deviceName,
+    return {...actionSummary(base),targetSet:{version:2,profile:this.profile,rules:this.rules,deviceName:this.deviceName,
       active:this.active,cursor:this.cursor,lastActionId:this.lastActionId,globalActionAt:this.globalActionAt,
       globalLastClock:this.globalLastClock,pipelines}};
   }
   static restore(x){
     const m=x.targetSet,integer=n=>Number.isSafeInteger(n)&&n>=0;
     if(!m||Object.keys(m).sort().join()!=='active,cursor,deviceName,globalActionAt,globalLastClock,lastActionId,pipelines,profile,rules,version'||
-      m.version!==1||m.profile!=='continuous-v1'||!Array.isArray(m.pipelines)||m.pipelines.length!==m.rules?.length||
+      ![1,2].includes(m.version)||m.profile!=='continuous-v1'||!Array.isArray(m.pipelines)||
+      !Array.isArray(m.rules)||m.rules.some(r=>!r?.host)||m.pipelines.length!==m.rules.length||
       ![m.active,m.cursor,m.lastActionId].every(n=>integer(n)&&n<m.rules.length)||
       ![m.globalActionAt,m.globalLastClock].every(n=>n===null||Number.isFinite(n)&&n>=0)||
       m.globalActionAt!==null&&(m.globalLastClock===null||m.globalActionAt>m.globalLastClock))throw Error('invalid_target_snapshot');
     const p=new TargetSet(m.profile,{targets:m.rules,host:m.rules[0].host,deviceName:m.deviceName});
     p.pipelines=m.pipelines.map((s,i)=>{
-      if(s.targetSet||JSON.stringify(s.scope)!==JSON.stringify(scope(m,m.rules[i]))||s.slowBps!==m.rules[i].slowBps)
+      if(s.targetSet||s.continuous!==true||!s.review||JSON.stringify(s.scope)!==JSON.stringify(scope(m,m.rules[i]))||s.slowBps!==m.rules[i].slowBps)
         throw Error('target_snapshot_scope_changed');
       return snapshots.restore(s);
     });
     Object.assign(p,{active:m.active,cursor:m.cursor,lastActionId:m.lastActionId,
       globalActionAt:m.globalActionAt,globalLastClock:m.globalLastClock});
     const {targetSet,...base}=x;
-    if(JSON.stringify(base)!==JSON.stringify(m.pipelines[m.lastActionId])||p.own.actionAt!==p.globalActionAt||
+    const last=m.pipelines[m.lastActionId],expected=m.version===1?last:actionSummary(last);
+    if(JSON.stringify(base)!==JSON.stringify(expected)||p.own.actionAt!==p.globalActionAt||
       p.pipelines.some(q=>q.own.actionAt!==null&&(p.globalActionAt===null||q.own.actionAt>p.globalActionAt)))
       throw Error('target_snapshot_action_clock');
     return p;
@@ -2575,14 +2730,14 @@ class PatternTargets extends TargetSet{
   }
   ruleFor(host,port){return this.configuredRules.find(r=>matchesTarget(r,host,port));}
   addHost(host,port,present=new Set()){
-    if(this.rules.some(r=>r.host===host&&r.port===port))return;
+    if(this.rules.some(r=>r.host===host&&r.port===port))return true;
     const rule=this.ruleFor(host,port);if(!rule)throw Error('unconfigured_target_host');
-    if(this.rules.length>=4){
+    if(this.rules.length>=MAX_TARGETS){
       // Bound memory. Retain the most recent action's policy and all currently
       // present endpoints. The new frame always establishes a fresh baseline.
-      const i=this.rules.findIndex((r,i)=>i!==this.lastActionId&&r.id!==this.configuredRules[0].id&&
+      const i=this.rules.findIndex((r,i)=>i!==0&&i!==this.lastActionId&&
         !present.has(r.host+':'+r.port));
-      if(i<0)throw Error('target_instance_capacity');
+      if(i<0)return false;
       const evicted=this.pipelines[i];
       if(evicted.sampling?.coarseWait)
         this.evictedWaitExits=(this.evictedWaitExits||0)+1;
@@ -2595,7 +2750,7 @@ class PatternTargets extends TargetSet{
     const exact={id,host,port,slowBps:rule.slowBps,...(rule.playbackPolicy?{playbackPolicy:rule.playbackPolicy}:{})};
     const p=new Pipeline(this.profile,scope(this,exact),rule.slowBps);p.explicitScope=true;
     if(this.pipelines.every(p=>p.sampling))p.enableWaitSampling();
-    this.rules.push(exact);this.pipelines.push(p);
+    this.rules.push(exact);this.pipelines.push(p);return true;
   }
   seed(prior){for(const p of prior){const d=p.detector.p;
     if(this.ruleFor(d.host,d.port))this.addHost(d.host,d.port);}}
@@ -2607,8 +2762,16 @@ class PatternTargets extends TargetSet{
       const dest=endpoint(row.URL);if(dest&&this.ruleFor(dest.host,dest.port))actual.set(dest.host+':'+dest.port,dest);
     }
     const present=new Set(actual.keys());
-    for(const dest of actual.values())this.addHost(dest.host,dest.port,present);
+    const admitted=new Set(this.rules.map(r=>r.host+':'+r.port));
+    const candidates=[];
+    for(const [key,dest] of actual)if(!admitted.has(key)){
+      candidates.push({key,dest,priority:this.configuredRules.indexOf(this.ruleFor(dest.host,dest.port))});
+    }
+    candidates.sort((a,b)=>a.priority-b.priority||(a.key<b.key?-1:a.key>b.key?1:0));
+    let skipped=0;
+    for(const {dest} of candidates)if(!this.addHost(dest.host,dest.port,present))skipped++;
     const frame=super.ingest(payload,begin,end,engine);
+    frame.skippedHosts=skipped;
     frame.point.observed_received_bytes+=this.retiredObservedBytes;
     return frame;
   }
@@ -2644,7 +2807,6 @@ const {Pipeline,fingerprint}=require('../pipeline');
 const targetSet=require('../target-set');
 const {targetRules,matchesTarget}=require('./jobs');
 const {endpoint}=require('../core/adapter');
-const {byteLength}=require('../core/runner');
 const ownership=require('./ownership');
 const snapshots=require('./snapshot');
 const evidence=require('./long-evidence');
@@ -2654,7 +2816,7 @@ const {FAST,WAIT,ABSENT}=require('../policy/wait-sampling');
 const continuous=require('./continuous'),allowance=require('./allowance');
 const {explain}=require('../policy/decision-evidence');
 const schedule=require('./schedule');
-const PERIOD=schedule.periodMs,RESERVE=schedule.reserveMs,MAX_STATE=524288;
+const PERIOD=schedule.periodMs,RESERVE=schedule.reserveMs;
 const finite=x=>typeof x==='number'&&Number.isFinite(x);
 const integer=x=>Number.isSafeInteger(x)&&x>=0;
 const copy=x=>JSON.parse(JSON.stringify(x));
@@ -2725,6 +2887,7 @@ function validateHandoff(s,b){
     (b.maxAttempts!==null&&s.attemptsReserved>b.maxAttempts)||s.invocations>s.attemptsReserved||!Array.isArray(s.actions)||
     s.actions.length+(cont?s.continuous.actionsDropped:0)!==s.invocations||!Array.isArray(s.recent)||s.recent.length>64||
     !Array.isArray(s.events)||s.events.length>96||!Array.isArray(s.sessionHistory)||
+    ['recentBudgetOmitted','eventsBudgetOmitted'].some(k=>k in s&&!integer(s[k]))||
     s.sessionHistory.length+(s.sessionHistoryDropped||0)!==s.sessions||
     !integer(s.runStartedMs)||!integer(s.updatedMs)||s.updatedMs<s.runStartedMs||
     !(s.originMs===null||integer(s.originMs))||!(s.actionsDisabled===null||s.actionsDisabled==='operator_observe'))
@@ -2737,6 +2900,8 @@ function validateHandoff(s,b){
       typeof a.reason!=='string'||!/^[a-z_]{1,80}$/.test(a.reason)))throw Error('invalid_dispatch_cancellations');
   if(b.profile==='long-v1'||cont){
     evidence.validate(s.longEvidence);
+    const skips=s.longEvidence.targetCapacitySkips;
+    if(skips&&(skips.frames>s.samples||skips.lastSkippedMs>s.updatedMs))throw Error('invalid_long_evidence');
     if(!s.pipeline.review||!integer(s.sessionHistoryDropped)||s.sessionHistory.length>16)
       throw Error('invalid_long_handoff');
   }
@@ -2837,7 +3002,7 @@ function start(o){
   function rebaseline(old,t){
     if(old.isTargetSet)return old.rebaseline(t,rebaseline);
     const p=new Pipeline('continuous-v1',old.scope,old.slowBps),ownPending=old.own.actionAt!==null&&t/1000-old.own.actionAt<5;
-    p.explicitScope=old.explicitScope;Object.assign(p.own,old.own);p.enableWaitSampling(old.sampling?.s??null);p.sampling.resetCadence();
+    p.explicitScope=old.explicitScope;p.detector.s.total=old.detector.s.total;Object.assign(p.own,old.own);p.enableWaitSampling(old.sampling?.s??null);p.sampling.resetCadence();
     p.review.s={...old.review.s,disarmed:'successor_lost_or_ambiguous',successor:null,previous:null,
       quietAt:null,fast:null,hadTarget:ownPending,emptyAt:null,emptyLast:null,entryAt:null};
     delete p.review.s.postActionSeen;delete p.review.s.siblingFast;delete p.review.s.fastHistory;
@@ -2880,7 +3045,7 @@ function start(o){
     return {...s,...h,closed:false,terminal:false,reason:null,updatedMs:begin,sessionStartedMs:begin,
       sessionDeadlineMs:sessionDeadline,recoveries:(s.recoveries||0)+(recovering?1:0),
       lastFault:recovering?'interrupted_session':s.lastFault,sessions:s.sessions+1,phase:'starting',pipeline:snapshots.capture(pipeline)};
-  },recovering?begin:null,cont&&same?{now}:null);
+  },recovering?begin:null,cont&&same?{now}:null,evidence.encodeRoot);
   if(!claim.accepted){done(claim.reason);return;}
   owned=claim.header;state=claim.state;
   if(pipeline.isTargetSet&&state.recentTargetId&&Array.isArray(state.recent)&&state.recent.length)
@@ -2904,7 +3069,7 @@ function start(o){
   if(state.longEvidence)state.longEvidence.generations.push(state.generation);
   const encode=ownership.writer(store);
   let nextCheckpoint=begin+schedule.checkpointMs,signalCheck=null,cachedStop=null,cachedObserve=null,lastFrame=null;
-  let observedEngine=null,lastPersistedMs=begin,grantCheck=null;
+  let observedEngine=null,lastPersistedMs=begin,grantCheck=null,lastCapacityEventMs=null;
   function event(type,fields={}){state.events.push({atMs:now(),type,...fields});if(state.events.length>96)state.events.shift();}
   function signals(force=false){
     const t=now();if(force||signalCheck===null||t-signalCheck>=1000){
@@ -2923,11 +3088,7 @@ function start(o){
       for(const a of state.actions)if(!a.__sealedExcerpt&&!a.detailRef)evidence.boundAction(a);
     }
     if(cont)evidence.notePersistStart(state,state.updatedMs);
-    const raw=encode(state),savedBytes=byteLength(raw);if(savedBytes>MAX_STATE)throw Error('evidence_capacity');
-    // Do not stringify the hydrated history a second time in the dispatch path.
-    // This explicit field measures the stored root only; legacy maxSavedBytes
-    // remains historical and must not be reinterpreted as heap or total storage.
-    if(state.longEvidence)state.longEvidence.maxRootBytes=Math.max(state.longEvidence.maxRootBytes??0,savedBytes);
+    const raw=evidence.encodeRoot(state,encode);
     const k=ownership.key(state.generation,'state');
     if(store.write(k,raw)!==true||store.read(k)!==raw)throw Error('state_write_failed');
     lastPersistedMs=state.updatedMs;
@@ -3083,9 +3244,20 @@ function start(o){
       decision:{point:f.point,startup:f.startup,rearm:f.rearm,reason:d.reason,
         explanation:explain(pipeline,f,d,first)},before:before.slice(-33),
       followup:[],followupEndMs:null,effectConfirmedMs:null,firstThresholdMs:null,successors:[]};
+    const prevActions=state.actions.length,prevReserved=state.attemptsReserved,prevEvents=state.events.length;
+    const prevAllowance=cont?copy(state.continuous.allowance):null;
     if(cont){const reservation=allowance.reserve(state.continuous.allowance,now());
       if(!reservation.allowed)return false;state.continuous.allowance=reservation.next;a.allowance=reservation.source;}
-    state.actions.push(a);state.attemptsReserved++;event('action_reserved',{sequence:a.sequence});persist();
+    state.actions.push(a);state.attemptsReserved++;event('action_reserved',{sequence:a.sequence});
+    try{persist();}
+    catch(err){
+      // Encoding/bounding rejections happen strictly before store.write and dispatch.
+      if(err&&['evidence_capacity','action_record_capacity'].includes(err.message)){
+        state.actions.length=prevActions;state.attemptsReserved=prevReserved;state.events.length=prevEvents;
+        if(cont)state.continuous.allowance=prevAllowance;
+      }
+      throw err;
+    }
     // Set this only AFTER durable confirmation. Failed/unknown writes remain
     // reserved_unknown and can never enter the proven-no-dispatch path.
     reservedPending={a,first:{row:d.row,reason:d.reason,receivedMs:f.received_ms,...(f.targetId?{targetId:f.targetId}:{})},rechecks:0};
@@ -3119,6 +3291,7 @@ function start(o){
       if(end>=sessionDeadline){yieldOrFinish();return;}
       if(!payload||!Array.isArray(payload.requests)){readFailure('invalid_requests_shape');return;}
       state.readFailures=0;
+      if(payload.requests.length>10000)throw Error('unexpected_response_size_or_shape');
       const relevant=[],idCounts=new Map();
       for(const r of payload.requests){
         if(r&&typeof r==='object'&&r.id!==undefined)idCounts.set(r.id,(idCounts.get(r.id)||0)+1);
@@ -3126,20 +3299,27 @@ function start(o){
         const dest=endpoint(r.URL);
         if(dest&&rules.some(rule=>matchesTarget(rule,dest.host,dest.port)))relevant.push(r);
       }
-      if(relevant.some(r=>!['TCP','HTTPS'].includes(r.method)))throw Error('unexpected_target_transport');
-      if(state.streamId===null&&relevant.length){const ids=new Set(relevant.map(r=>r.engineIdentifier));
-        if(ids.size!==1||![...ids].every(integer))throw Error('ambiguous_stream_identity');state.streamId=[...ids][0];}
+      for(const r of relevant){
+        if(!['TCP','HTTPS'].includes(r.method))throw Error('unexpected_target_transport');
+        fingerprint({id:r.id,inBytes:r.inBytes,started:r.startDate,engine:r.engineIdentifier});
+        if(idCounts.get(r.id)!==1)throw Error('ambiguous_identity');
+      }
       const engineIds=new Set(relevant.map(r=>r.engineIdentifier));
-      observedEngine=engineIds.size===1&&integer([...engineIds][0])?[...engineIds][0]:null;
-      if(cont&&b.engineRecovery==='auto'&&observedEngine!==null&&state.streamId!==null&&observedEngine!==state.streamId){
+      if(relevant.length&&engineIds.size!==1)throw Error('ambiguous_stream_identity');
+      observedEngine=relevant.length?[...engineIds][0]:null;
+      if(state.streamId===null)state.streamId=observedEngine;
+      if(observedEngine!==null&&observedEngine!==state.streamId){
+        if(!cont||b.engineRecovery!=='auto')throw Error('engine_changed');
         diagnostics.fault(state.diagnostics,'engine_rebaseline',state,end,'engine_changed_rebaseline',
           {observedEngine,lastCheckpointMs:lastPersistedMs});
         pipeline=rebaseline(pipeline,end);
         state.streamId=observedEngine;pending=null;pendingByTarget.clear();state.recent=[];recentByTarget.clear();
       }
-      const hasDupRelevantId=relevant.some(r=>idCounts.get(r.id)>1);
-      const ingestPayload=hasDupRelevantId||payload.requests.length>10000?payload:{requests:relevant};
-      const f=pipeline.ingest(ingestPayload,t,end,state.streamId===null?undefined:state.streamId);lastFrame=f;
+      const f=pipeline.ingest({requests:relevant},t,end,state.streamId??undefined);lastFrame=f;
+      if(pipeline.isPatternTargets){
+        const edge=evidence.capacityFrame(state.longEvidence,f.skippedHosts,end);
+        if(edge&&(lastCapacityEventMs===null||end-lastCapacityEventMs>=5000)){event(edge);lastCapacityEventMs=end;}
+      }
       const identityFrames=(pipeline.isTargetSet?pipeline.frames:[f]).filter(x=>x.identityRebaseline);
       if(identityFrames.length){
         pending=null;pendingByTarget.clear();
@@ -3276,9 +3456,10 @@ function matchesTarget(rule,host,port){
   const middle=host.slice(p[0].length,host.length-p[1].length);
   return /^[a-z0-9-]+$/.test(middle);
 }
+const MAX_TARGETS=8;
 function targetRules(b){
   const rules=b.targets??[{id:'primary',host:b.host,port:443,slowBps:2000000}];
-  if(!Array.isArray(rules)||!rules.length||rules.length>4)throw Error('invalid_target_rules');
+  if(!Array.isArray(rules)||!rules.length||rules.length>MAX_TARGETS)throw Error('invalid_target_rules');
   const ids=new Set();
   for(const r of rules){
     const pattern=r&&'hostPattern' in r;
@@ -3708,7 +3889,7 @@ function topup(s,o,g){
     state.grants={version:1,sequence:g.sequence,entries:[...entries,copy(g)]};return state;
   });return {status:'grant_received',received:true,duplicate:false,grant:copy(g),grants:next.grants};
 }
-module.exports={targetRules,matchesTarget,topup,PERIOD,canonical,validateService,validateTask,context,status,submit,cancel,admit,complete,control,checkEnvironment};
+module.exports={MAX_TARGETS,targetRules,matchesTarget,topup,PERIOD,canonical,validateService,validateTask,context,status,submit,cancel,admit,complete,control,checkEnvironment};
 
 };
 __factories["src/autonomous/job-probe"]=function(module,exports,require){

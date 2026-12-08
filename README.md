@@ -4,7 +4,9 @@ The continuous worker reads active requests every 100 ms during measurement and 
 
 A newly observed playback after confirmed idle receives a four-second startup window, including after a read timeout or worker handoff. Executor recovery observation is preserved while startup or sampling guards are active. A retry retains its five-second observation window. Exact hosts and matched Apple video hosts share each read and keep separate connection measurements.
 
-Additional configured hosts are tracked when first seen. An inactive host can be measured again after its state is evicted from the four-host cache. The primary host and the host of the last retry retain their state.
+Installations can configure up to eight non-overlapping target rules and retain up to eight active endpoints in the runtime cache. Additional configured hosts are tracked when first seen, admitted deterministically by configured rule order and endpoint name. An inactive host can be measured again after its state is evicted from the eight-host cache. The primary host, the host of the last retry, and all endpoints present in the current frame retain their state; if all eight slots are protected when another matching host appears, the overflow endpoint is skipped for that frame without stopping or locking the admitted slots, while all matching rows remain subject to transport, identity, and engine checks.
+
+Each slot retains up to 1,024 connection identities in a compact lossless snapshot format and preserves four-second startup protection on identity reuse. Multi-target snapshots store a single copy of each slot plus the handoff action summary (forward-compatible with v1 snapshots). Root persistence enforces a 504 KiB UTF-8 ceiling on non-terminal writes (reserving 8 KiB for terminal closure and fault persistence), trimming optional observation excerpts first while preserving active bins, omitted sample/byte summaries, action ledgers, quota accounting, and recovery state.
 
 Recovery excerpts identify their target and track simultaneous resumes independently. A quiet interval ends an excerpt for that target. Returning to a slower polling cadence during a healthy download keeps the excerpt open. Read latency and timed checkpoint writes are available in the worker logs.
 
@@ -14,6 +16,6 @@ Continuous installations can declare an optional `workerSlot` (`A` for `vidhub-j
 
 Use the commit-pinned script URL and verify the downloaded bundle with `shasum -a 256 -c SHA256SUMS`. The worker requires an authorized job for the installation.
 
-Code ID `3748a7953d1050485a4fcceff28a3ab75ad660ed4bd82cf773f2c66ce7c63f04`
+Code ID `1af3736b6c228ab4e3835c64d57559ad203e7ddaf43e775c0de2a7f59d7a7e5a`
 
-Bundle SHA-256 `c2a4b4915bc999155c6b05ccc5bd0a5365af8718dfff2b6863e4010228d97a13`
+Bundle SHA-256 `56efaa6ec61170a722652221aa2cee9ad70d5ce423605d0f6318d0bdb68a46e5`
